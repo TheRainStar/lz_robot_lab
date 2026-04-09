@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
 
 
+# 速度跟踪类        1～4
+# 关节与动作类       5～12
+# 足部接触与运动类    13～23
+# 姿态与稳定性类     24～29
+
+
+# 1. 跟踪机体坐标系下的 xy 平面线速度
+# 计算命令速度与实际速度的误差，用指数核映射为奖励：reward = exp(-lin_vel_error / std²)
 def track_lin_vel_xy_exp(
     env: ManagerBasedRLEnv, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -35,6 +43,8 @@ def track_lin_vel_xy_exp(
     return reward
 
 
+# 2. 跟踪机体坐标系下的 z 轴角速度（偏航）
+# 类似线速度跟踪，针对角速度误差 使用指数核映射为奖励：reward = exp(-ang_vel_error / std²)
 def track_ang_vel_z_exp(
     env: ManagerBasedRLEnv, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -48,6 +58,8 @@ def track_ang_vel_z_exp(
     return reward
 
 
+# 3. 在偏航对齐的机体坐标系下跟踪 xy 线速度
+# 用四元数将世界坐标系速度转换到偏航对齐坐标系，再计算误差并使用指数核映射为奖励：reward = exp(-lin_vel_error / std²)
 def track_lin_vel_xy_yaw_frame_exp(
     env, std: float, command_name: str, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -63,6 +75,8 @@ def track_lin_vel_xy_yaw_frame_exp(
     return reward
 
 
+# 4. 跟踪世界坐标系下的 z 轴角速度
+# 直接用世界坐标系角速度计算误差，使用指数核映射为奖励：reward = exp(-ang_vel_error / std²)
 def track_ang_vel_z_world_exp(
     env, command_name: str, std: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -75,6 +89,8 @@ def track_ang_vel_z_world_exp(
     return reward
 
 
+# 5. 惩罚关节功率（能量消耗）
+# 计算每个关节的功率（关节速度 * 施加的力矩），取绝对值后求和作为奖励的负值：reward = -sum(|joint_vel * applied_torque|)
 def joint_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Reward joint_power"""
     # extract the used quantities (to enable type-hinting)
@@ -87,6 +103,8 @@ def joint_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityC
     return reward
 
 
+# 6. 命令较小时，惩罚关节偏离默认位置
+# 当命令的线速度较小时，计算关节位置与默认位置的 L1 距离，并乘以一个二值掩码（当命令小于阈值时为 1，否则为 0）作为奖励：reward = L1(joint_pos - default_pos) * (command < threshold)
 def stand_still(
     env: ManagerBasedRLEnv,
     command_name: str,
@@ -101,6 +119,8 @@ def stand_still(
     return reward
 
 
+# 7. 分场景惩罚关节位置偏离默认
+# 当命令较大或机器人移动较快时，计算关节位置与默认位置的 L2 距离作为奖励；否则乘以一个较小的缩放因子惩罚偏离：reward = L2(joint_pos - default_pos) * (command > threshold or body_vel > threshold) + stand_still_scale * L2(joint_pos - default_pos) * (command <= threshold and body_vel <= threshold)
 def joint_pos_penalty(
     env: ManagerBasedRLEnv,
     command_name: str,
@@ -126,6 +146,8 @@ def joint_pos_penalty(
     return reward
 
 
+# 8. 分场景惩罚轮子关节速度
+# 当命令较大或机器人移动较快时，计算轮子关节速度的 L1 距离作为奖励；否则乘以一个较小的缩放因子惩罚轮子关节速度：reward = sum(|joint_vel|) * (command > threshold or body_vel > threshold) + stand_still_scale * sum(|joint_vel|) * (command <= threshold and body_vel <= threshold)
 def wheel_vel_penalty(
     env: ManagerBasedRLEnv,
     sensor_cfg: SceneEntityCfg,
@@ -150,6 +172,10 @@ def wheel_vel_penalty(
     return reward
 
 
+# 9. 步态奖励
+# 这个奖励项比较复杂，主要是为了鼓励四足机器人学习特定的步态（如对角步态）。
+# 它通过惩罚和奖励不同脚之间的接触时间差异来实现。对于同步的脚对，如果它们的空中时间和接触时间差异较小，则给予奖励；
+# 对于非同步的脚对，如果一个脚在空中而另一个脚在地面，则给予奖励。只有当命令速度较大或机器人移动较快时才会计算这个奖励，以鼓励在运动时保持正确的步态。
 class GaitReward(ManagerTermBase):
     """Gait enforcing reward term for quadrupeds.
 
@@ -252,6 +278,9 @@ class GaitReward(ManagerTermBase):
         return torch.exp(-(se_act_0 + se_act_1) / self.std)
 
 
+# 10. 奖励左右关节位置镜像对称
+# 计算镜像关节对的位置差平方和
+# 对于左右镜像的关节对，计算它们位置的 L2 距离，并使用指数核映射为奖励：reward = exp(-L2(joint_pos_left - joint_pos_right) / std²)，同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def joint_mirror(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, mirror_joints: list[list[str]]) -> torch.Tensor:
     # extract the used quantities (to enable type-hinting)
     asset: Articulation = env.scene[asset_cfg.name]
@@ -274,6 +303,9 @@ def joint_mirror(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, mirror_joint
     return reward
 
 
+# 11. 奖励左右动作镜像对称
+# 计算镜像关节对的动作绝对值差平方和
+# 对于左右镜像的关节对，计算它们动作的绝对值差的 L2 距离，并使用指数核映射为奖励：reward = exp(-L2(|action_left| - |action_right|) / std²)，同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def action_mirror(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, mirror_joints: list[list[str]]) -> torch.Tensor:
     # extract the used quantities (to enable type-hinting)
     asset: Articulation = env.scene[asset_cfg.name]
@@ -299,6 +331,9 @@ def action_mirror(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, mirror_join
     return reward
 
 
+# 12. 奖励关节组内动作同步
+# 计算关节组内动作的方差（方差越小越同步）
+# 对于预定义的关节组，计算它们动作的绝对值的方差，并使用指数核映射为奖励：reward = exp(-variance(|actions_in_group|) / std²)，同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def action_sync(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, joint_groups: list[list[str]]) -> torch.Tensor:
     # extract the used quantities (to enable type-hinting)
     asset: Articulation = env.scene[asset_cfg.name]
@@ -333,6 +368,9 @@ def action_sync(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, joint_groups:
     return reward
 
 
+# 13. 奖励足部空中时间（鼓励迈步）
+# 当足部首次触地时，若空中时间 > 阈值则给予奖励
+# 对于每只脚，当它首次接触地面时，如果它在空中停留的时间超过一个阈值，则给予奖励。这个奖励鼓励机器人抬起脚并迈步，而不是拖着脚走路。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时迈步。
 def feet_air_time(
     env: ManagerBasedRLEnv, command_name: str, sensor_cfg: SceneEntityCfg, threshold: float
 ) -> torch.Tensor:
@@ -356,6 +394,10 @@ def feet_air_time(
     return reward
 
 
+# 14. 双足机器人专用：奖励单脚站立时的空中时间
+# 仅当单脚接触时，奖励另一只脚的空中时间（上限为阈值）
+# 这个奖励项专门针对双足机器人设计，鼓励它们在单脚站立时保持平衡。对于每只脚，当它是唯一接触地面的脚时，奖励另一只脚的空中时间（但奖励会被一个阈值限制）。
+# 这个奖励有助于训练双足机器人学会单脚站立和平衡。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持平衡。
 def feet_air_time_positive_biped(env, command_name: str, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Reward long steps taken by the feet for bipeds.
 
@@ -379,6 +421,9 @@ def feet_air_time_positive_biped(env, command_name: str, threshold: float, senso
     return reward
 
 
+# 15. 惩罚各足部空中 / 接触时间的方差（鼓励步态均匀）
+# 计算所有足部空中时间和接触时间的方差之和
+# 计算所有脚的空中时间和接触时间的方差，并将它们相加作为奖励的负值：reward = - (variance(air_time) + variance(contact_time))，同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def feet_air_time_variance_penalty(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Penalize variance in the amount of time each foot spends in the air/on the ground relative to each other"""
     # extract the used quantities (to enable type-hinting)
@@ -393,6 +438,8 @@ def feet_air_time_variance_penalty(env: ManagerBasedRLEnv, sensor_cfg: SceneEnti
     return reward
 
 
+# 16. 奖励足部接触数量符合预期
+# 当脚的接触数量不等于预期值时给予奖励（例如，对于四足机器人，如果预期是两只脚接触地面，那么当接触数量不等于两只时给予奖励），同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def feet_contact(
     env: ManagerBasedRLEnv, command_name: str, expect_contact_num: int, sensor_cfg: SceneEntityCfg
 ) -> torch.Tensor:
@@ -409,6 +456,8 @@ def feet_contact(
     return reward
 
 
+# 17. 奖励足部接触数量不符合预期（鼓励迈步）
+# 当脚的接触数量等于预期值时给予奖励（例如，对于四足机器人，如果预期是两只脚接触地面，那么当接触数量等于两只时给予奖励），同时乘以一个基于重力投影的缩放因子来减少空中时的奖励
 def feet_contact_without_cmd(env: ManagerBasedRLEnv, command_name: str, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Reward feet contact"""
     # extract the used quantities (to enable type-hinting)
@@ -421,6 +470,9 @@ def feet_contact_without_cmd(env: ManagerBasedRLEnv, command_name: str, sensor_c
     return reward
 
 
+# 18. 惩罚足部绊倒（检测垂直面碰撞）
+# 若足部水平力 > 4× 垂直力，则判定为绊倒并惩罚
+# 这个奖励项旨在惩罚足部绊倒的情况，特别是当脚部碰到垂直面时。它通过比较足部的水平力和垂直力来检测绊倒：如果水平力大于垂直力的四倍，则认为发生了绊倒，并给予惩罚。这个奖励有助于训练机器人学会抬起脚并避免碰到障碍物。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时避免绊倒。
 def feet_stumble(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     # extract the used quantities (to enable type-hinting)
     contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
@@ -432,6 +484,10 @@ def feet_stumble(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Te
     return reward
 
 
+# 19. 奖励足部在 y 轴（左右方向）保持期望宽度
+# 计算实际 y 轴位置与期望位置的误差，用指数核映射
+# 这个奖励项鼓励足部在左右方向上保持期望的站立宽度。它通过计算每只脚在 y 轴上的实际位置与期望位置之间的误差，并使用指数核将其映射为奖励。
+# 这个奖励有助于训练机器人保持稳定的站立姿势，特别是在运动时。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持正确的站立宽度。
 def feet_distance_y_exp(
     env: ManagerBasedRLEnv, stance_width: float, std: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -457,6 +513,10 @@ def feet_distance_y_exp(
     return reward
 
 
+# 20. 奖励足部在 xy 平面保持期望站位（宽度 + 长度）
+# 同时惩罚 x 轴（前后）和 y 轴（左右）的位置误差
+# 这个奖励项鼓励足部在 xy 平面上保持期望的站位，包括宽度和长度。它通过计算每只脚在 x 轴和 y 轴上的实际位置与期望位置之间的误差，并使用指数核将其映射为奖励。
+# 这个奖励有助于训练机器人保持稳定的站立姿势和正确的步态，特别是在运动时。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持正确的站位。
 def feet_distance_xy_exp(
     env: ManagerBasedRLEnv,
     stance_width: float,
@@ -500,6 +560,10 @@ def feet_distance_xy_exp(
     return reward
 
 
+# 21. 奖励摆动足达到目标高度
+# 计算足部高度与目标高度的误差，用速度的 tanh 值加权（速度越快，高度奖励越重要）
+# 这个奖励项鼓励摆动的足部达到目标高度。它通过计算每只脚的高度与目标高度之间的误差，并使用速度的 tanh 值作为权重来增加奖励（速度越快，高度奖励越重要）。
+# 这个奖励有助于训练机器人学会抬起脚并迈步，特别是在运动时。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时抬起脚。
 def feet_height(
     env: ManagerBasedRLEnv,
     command_name: str,
@@ -520,6 +584,11 @@ def feet_height(
     return reward
 
 
+# 22. 奖励摆动足在身体坐标系下达到目标高度
+# 将足部位置转换到身体坐标系下，计算高度误差并用速度的 tanh 值加权
+# 这个奖励项与前一个类似，但它将足部位置转换到身体坐标系下进行计算。这有助于确保奖励与机器人身体的相对位置相关，而不是绝对位置。
+# 它通过计算每只脚在身体坐标系下的高度与目标高度之间的误差，并使用速度的 tanh 值作为权重来增加奖励（速度越快，高度奖励越重要）。
+# 这个奖励有助于训练机器人学会抬起脚并迈步，特别是在运动时。只有当命令速度较大时才会计算这个奖励，以鼓励在运动时抬起脚。
 def feet_height_body(
     env: ManagerBasedRLEnv,
     command_name: str,
@@ -550,6 +619,10 @@ def feet_height_body(
     return reward
 
 
+# 23. 惩罚足部滑动
+# 当足部接触地面时，惩罚其水平速度
+# 这个奖励项旨在惩罚足部在接触地面时的滑动。它通过计算足部的水平速度，并在足部接触地面时给予惩罚。这个奖励有助于训练机器人学会抬起脚并迈步，而不是拖着脚走路。
+# 只有当命令速度较大时才会计算这个奖励，以鼓励在运动时避免足部滑动。
 def feet_slide(
     env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:
@@ -598,6 +671,10 @@ def feet_slide(
 #     return torch.sum(diff, dim=1)
 
 
+# 24. 惩罚机体偏离竖直方向
+# 计算 (1 - 重力投影在机体 z 轴的分量) 的平方
+# 这个奖励项惩罚机器人机体偏离竖直方向。它通过计算重力向量在机体 z 轴上的分量，并使用 (1 - 该分量) 的平方作为奖励。这个奖励有助于训练机器人保持直立姿势，特别是在运动时。
+# 只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持直立。
 def upward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalize z-axis base linear velocity using L2 squared kernel."""
     # extract the used quantities (to enable type-hinting)
@@ -606,6 +683,10 @@ def upward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("r
     return reward
 
 
+# 25. 惩罚基座高度偏离目标高度
+# 计算实际高度与目标高度的平方误差（可通过传感器调整目标高度以适应地形）
+# 这个奖励项惩罚机器人基座高度偏离目标高度。它通过计算实际高度与目标高度之间的平方误差来给予惩罚。对于平坦地形，目标高度是在世界坐标系下的一个固定值；
+# 对于崎岖地形，可以使用传感器数据来调整目标高度，以适应地形的变化。
 def base_height_l2(
     env: ManagerBasedRLEnv,
     target_height: float,
@@ -637,6 +718,10 @@ def base_height_l2(
     return reward
 
 
+# 26. 惩罚基座 z 轴（竖直）线速度
+# 直接计算 z 轴线速度的平方
+# 这个奖励项惩罚机器人基座在 z 轴（竖直方向）的线速度。它通过直接计算 z 轴线速度的平方来给予惩罚。这个奖励有助于训练机器人保持稳定的高度，特别是在运动时。
+# 只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持稳定的高度。
 def lin_vel_z_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalize z-axis base linear velocity using L2 squared kernel."""
     # extract the used quantities (to enable type-hinting)
@@ -646,6 +731,10 @@ def lin_vel_z_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntity
     return reward
 
 
+# 27. 惩罚基座 xy 轴（俯仰 / 横滚）角速度
+# 计算 xy 轴角速度的平方和
+# 这个奖励项惩罚机器人基座在 xy 轴（俯仰和横滚方向）的角速度。它通过计算 xy 轴角速度的平方和来给予惩罚。这个奖励有助于训练机器人保持稳定的姿态，特别是在运动时。
+# 只有当命令速度较大时才会计算这个奖励，以鼓励在运动时保持稳定的姿态。
 def ang_vel_xy_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalize xy-axis base angular velocity using L2 squared kernel."""
     # extract the used quantities (to enable type-hinting)
@@ -655,6 +744,8 @@ def ang_vel_xy_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntit
     return reward
 
 
+# 28. 惩罚不期望的身体部位接触地面
+# 若指定部位的接触力 > 阈值，则给予惩罚
 def undesired_contacts(env: ManagerBasedRLEnv, threshold: float, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     """Penalize undesired contacts as the number of violations that are above a threshold."""
     # extract the used quantities (to enable type-hinting)
@@ -668,6 +759,8 @@ def undesired_contacts(env: ManagerBasedRLEnv, threshold: float, sensor_cfg: Sce
     return reward
 
 
+# 29. 惩罚基座不水平
+# 计算重力投影在机体 xy 轴的分量的平方和
 def flat_orientation_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Penalize non-flat base orientation using L2 squared kernel.
 

@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
 
+# 随机化刚体 / 关节的惯性张量
+# 功能：对指定刚体 / 关节的惯性张量对角元素（xx, yy, zz）进行随机化，模拟不同质量分布的物理特性。
 def randomize_rigid_body_inertia(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor | None,
@@ -73,6 +75,8 @@ def randomize_rigid_body_inertia(
     asset.root_physx_view.set_inertias(inertias, env_ids)
 
 
+# 随机化刚体 / 关节的质心（COM）位置
+# 功能：随机化指定刚体 / 关节的质心（COM）偏移位置，模拟质量分布的变化。
 def randomize_com_positions(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor | None,
@@ -135,6 +139,8 @@ Internal helper functions.
 """
 
 
+# 通用随机化辅助函数
+# 功能：封装了 “采样随机值 + 应用到目标属性” 的通用逻辑，被上述两个函数调用。
 def _randomize_prop_by_op(
     data: torch.Tensor,
     distribution_parameters: tuple[float | torch.Tensor, float | torch.Tensor],
@@ -200,6 +206,8 @@ def _randomize_prop_by_op(
     return data
 
 
+# 根状态均匀重置
+# 功能：在指定范围内均匀随机化机器人的根状态（位置、姿态、速度），用于环境重置时的初始状态多样化。
 def reset_root_state_uniform(
     env: ManagerBasedEnv,
     env_ids: torch.Tensor,

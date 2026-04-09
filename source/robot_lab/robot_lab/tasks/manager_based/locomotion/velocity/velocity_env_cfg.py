@@ -93,6 +93,55 @@ class MySceneCfg(InteractiveSceneCfg):
         ),
     )
 
+@configclass
+class TargetRangeSceneCfg(MySceneCfg):
+    """靶场场景：平坦地面 + 目标板正对机械狗 + 子弹轨迹射线。"""
+
+    target = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Target",
+        spawn=sim_utils.CuboidCfg(
+            size=(0.02, 0.5, 0.5),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(1.0, 0.0, 0.0), metallic=0.5
+            ),
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                disable_gravity=True,
+                linear_damping=0.0,
+                angular_damping=0.0,
+                max_linear_velocity=1000.0,
+                max_angular_velocity=1000.0,
+                max_depenetration_velocity=1.0,
+            ),
+            collision_props=sim_utils.CollisionPropertiesCfg(),
+        ),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(50.0, 0.0, 1.3)),
+    )
+
+    # 子弹轨迹射线：从机器人枪口发射
+    # 这将由脚本实时更新位置和方向（跟随机器人运动）
+    bullet_trajectory = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/BulletTrajectory",
+        spawn=sim_utils.CuboidCfg(
+            size=(100.0, 0.05, 0.05),  # 100m长的细射线 (length_x, width_y, height_z)
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(0.0, 1.0, 0.0),  # 绿色 
+                metallic=1.0,  # 完全金属质感
+                roughness=0.0,  # 完全光滑
+            ),
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                disable_gravity=True,
+                kinematic_enabled=True,  # 运动学物体，不参与物理仿真
+            ),
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                collision_enabled=False,  # 不产生碰撞，纯视觉化
+            ),
+        ),
+        # 初始位置（脚本会实时更新）
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.35, 0.0, 0.55)),
+    )
+
+
+
 
 ##
 # MDP settings
@@ -741,3 +790,52 @@ class LocomotionVelocityRoughEnvCfg(ManagerBasedRLEnvCfg):
                 reward_attr = getattr(self.rewards, attr)
                 if not callable(reward_attr) and reward_attr.weight == 0:
                     setattr(self.rewards, attr, None)
+
+
+@configclass
+class TargetRangeEnvCfg(LocomotionVelocityRoughEnvCfg):
+    """基础靶场训练环境配置，可被具体机器人继承。"""
+
+    scene: TargetRangeSceneCfg = TargetRangeSceneCfg(num_envs=1, env_spacing=240.0)
+
+    def __post_init__(self):
+        super().__post_init__()
+        # 平坦靶场，不需要高度扫描和崎岖地形课程
+        self.scene.terrain.terrain_type = "plane"
+        self.scene.terrain.terrain_generator = None
+        self.scene.height_scanner = None
+        self.scene.height_scanner_base = None
+        self.observations.policy.height_scan = None
+        self.observations.critic.height_scan = None
+        self.curriculum.terrain_levels = None
+
+        # 禁用有空body_names的事件和终止条件（这些在靶场环境中不适用）
+        self.events.randomize_apply_external_force_torque = None
+        self.events.randomize_rigid_body_mass_base = None  # 空body_names
+        self.terminations.illegal_contact = None
+
+        # 禁用所有与碰撞接触、脚部动作相关的奖励（靶场不需要这些）
+        # 这些奖励有空body_names配置，会导致初始化失败
+        self.rewards.base_height_l2 = None
+        self.rewards.body_lin_acc_l2 = None
+        self.rewards.feet_air_time = None
+        self.rewards.feet_air_time_variance = None
+        self.rewards.feet_gait = None
+        self.rewards.feet_contact = None
+        self.rewards.feet_contact_without_cmd = None
+        self.rewards.feet_stumble = None
+        self.rewards.feet_slide = None
+        self.rewards.feet_height = None
+        self.rewards.feet_height_body = None
+        self.rewards.feet_distance_y_exp = None
+        self.rewards.wheel_vel_penalty = None  # 轮腿机器人奖励，空joint_names
+        self.rewards.undesired_contacts = None  # 空body_names
+        self.rewards.contact_forces = None  # 空body_names
+
+        # 目标信息缓存，方便后续奖励/观测扩展
+        self.target_distance_m = 100.0
+        self.target_size_m = (0.5, 0.02, 0.5)
+        self.target_height_m = 1.3
+
+        if self.__class__.__name__ == "TargetRangeEnvCfg":
+            self.disable_zero_weight_rewards()
