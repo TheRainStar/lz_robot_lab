@@ -31,6 +31,12 @@ parser.add_argument(
 parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
 parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
 parser.add_argument(
+    "--fast",
+    action="store_true",
+    default=False,
+    help="Faster training iteration (shooting stability: smaller PPO rollout/update).",
+)
+parser.add_argument(
     "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
 )
 parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
@@ -118,10 +124,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     """Train with RSL-RL agent."""
     # override configurations with non-hydra CLI arguments
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
-    env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
+    if args_cli.num_envs is not None:
+        env_cfg.scene.num_envs = args_cli.num_envs
     agent_cfg.max_iterations = (
         args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg.max_iterations
     )
+    if args_cli.fast:
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.ppo_presets import apply_fast_ppo_preset
+
+        apply_fast_ppo_preset(agent_cfg)
+        print("[INFO] --fast: using reduced rollout steps and PPO update cost.")
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here

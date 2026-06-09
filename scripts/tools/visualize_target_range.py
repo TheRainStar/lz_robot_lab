@@ -17,8 +17,8 @@ parser = argparse.ArgumentParser(description="Visualize the target range trainin
 parser.add_argument(
     "--robot",
     type=str,
-    default="deeprobotics_q20a",
-    help="Robot model to use (deeprobotics_q20a, unitree_go2, etc.)",
+    default="deeprobotics_q25",
+    help="Robot model: deeprobotics_q25 / q25 (Load_sh_Link) or deeprobotics_q20a / q20a (GUN_MUZZLE)",
 )
 parser.add_argument("--num_steps", type=int, default=500, help="Number of simulation steps to run.")
 parser.add_argument(
@@ -47,6 +47,7 @@ simulation_app = app_launcher.app
 
 import torch
 import numpy as np
+import traceback
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.envs import ManagerBasedRLEnv
 
@@ -85,8 +86,6 @@ def calculate_ballistics(env, step):
         dict with keys: muzzle_pos, muzzle_dir, lateral_error, is_hit, hit_status_str
     """
     try:
-        from robot_lab.assets.deeprobotics import GunMuzzleCfg
-        
         # 获取机器人的基座位置和方向（world frame）
         robot_pos = env.scene["robot"].data.root_pos_w.cpu().numpy()[0]
         robot_quat = env.scene["robot"].data.root_quat_w.cpu().numpy()[0]  # (x,y,z,w)
@@ -95,11 +94,11 @@ def calculate_ballistics(env, step):
         rot_matrix = quat_to_rotation_matrix(robot_quat)
         
         # 计算枪口在世界坐标系中的位置
-        muzzle_local = np.array(GunMuzzleCfg.muzzle_pos_local)
+        muzzle_local = np.array(GunMuzzleCfg_for_vis.muzzle_pos_local)
         muzzle_world = robot_pos + rot_matrix @ muzzle_local
         
         # 计算射线方向（世界坐标系）
-        muzzle_dir_local = np.array(GunMuzzleCfg.muzzle_direction_local)
+        muzzle_dir_local = np.array(GunMuzzleCfg_for_vis.muzzle_direction_local)
         muzzle_dir_world = rot_matrix @ muzzle_dir_local
         muzzle_dir_world = muzzle_dir_world / (np.linalg.norm(muzzle_dir_world) + 1e-6)
         
@@ -133,23 +132,41 @@ def calculate_ballistics(env, step):
         return None
 
 
+# 【修改3】替换环境导入：从velocity的旧靶场配置改为shooting_stability的新环境
 # Import robot-specific target range configs
 try:
-    if args_cli.robot == "deeprobotics_q20a":
-        from robot_lab.tasks.manager_based.locomotion.velocity.config.quadruped.deeprobotics_q20a.target_range_env_cfg import (
-            DeeproboticsQ20ATargetRangeEnvCfg,
+    if args_cli.robot in ("deeprobotics_q25", "q25"):
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.shooting_stability_env_cfg import (
+            Q25ShootingStabilityEnvCfg,
         )
-        env_cfg = DeeproboticsQ20ATargetRangeEnvCfg()
+        from robot_lab.assets.deeprobotics import Q25LoadShGunCfg
+
+        env_cfg = Q25ShootingStabilityEnvCfg()
+        GunMuzzleCfg_for_vis = Q25LoadShGunCfg
+    elif args_cli.robot in ("deeprobotics_q20a", "q20a"):
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.shooting_stability_env_cfg import (
+            Q20AShootingStabilityEnvCfg,
+        )
+        from robot_lab.assets.deeprobotics import GunMuzzleCfg
+
+        env_cfg = Q20AShootingStabilityEnvCfg()
+        GunMuzzleCfg_for_vis = GunMuzzleCfg
     else:
         print(f"[WARNING] Robot '{args_cli.robot}' target range config not found.")
         print("[INFO] Using default target range config from velocity_env_cfg.py")
         from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import TargetRangeEnvCfg
+        from robot_lab.assets.deeprobotics import GunMuzzleCfg
+
         env_cfg = TargetRangeEnvCfg()
+        GunMuzzleCfg_for_vis = GunMuzzleCfg
 except ImportError as e:
     print(f"[ERROR] Failed to import config: {e}")
-    print("[INFO] Using default target range config from velocity_env_cfg.py")
+    print("[INFO] Falling back to default velocity target range config")
     from robot_lab.tasks.manager_based.locomotion.velocity.velocity_env_cfg import TargetRangeEnvCfg
+    from robot_lab.assets.deeprobotics import GunMuzzleCfg
+
     env_cfg = TargetRangeEnvCfg()
+    GunMuzzleCfg_for_vis = GunMuzzleCfg
 
 # configure environment
 env_cfg.scene.num_envs = 1
@@ -204,12 +221,20 @@ try:
 
         try:
             # 保持机器人稳定站立
-            default_joints = np.array([
-                0.0, -0.8, 1.6,    # FL_HipX, FL_HipY, FL_Knee
-                0.0, -0.8, 1.6,    # FR_HipX, FR_HipY, FR_Knee
-                0.0, -0.8, 1.6,    # HL_HipX, HL_HipY, HL_Knee
-                0.0, -0.8, 1.6,    # HR_HipX, HR_HipY, HR_Knee
-            ])
+            if args_cli.robot in ("deeprobotics_q25", "q25"):
+                default_joints = np.array([
+                    0.0, -0.67, 1.3,  # FL hip, thigh, calf
+                    0.0, -0.67, 1.3,  # FR
+                    0.0, -0.67, 1.3,  # RL
+                    0.0, -0.67, 1.3,  # RR
+                ])
+            else:
+                default_joints = np.array([
+                    0.0, -0.8, 1.6,    # FL_HipX, FL_HipY, FL_Knee
+                    0.0, -0.8, 1.6,    # FR_HipX, FR_HipY, FR_Knee
+                    0.0, -0.8, 1.6,    # HL_HipX, HL_HipY, HL_Knee
+                    0.0, -0.8, 1.6,    # HR_HipX, HR_HipY, HR_Knee
+                ])
             
             action = torch.from_numpy(default_joints.astype(np.float32)).to(env.device)
             action = action.unsqueeze(0).repeat(env.num_envs, 1)
@@ -217,7 +242,15 @@ try:
             obs, rewards, terminated, truncated, info = env.step(action)
 
             # Check if environment terminated/truncated and reset if needed
-            if terminated.any() or truncated.any():
+            if isinstance(terminated, torch.Tensor):
+                terminated = terminated.detach().cpu().numpy()
+            else:
+                terminated = np.asarray(terminated)
+            if isinstance(truncated, torch.Tensor):
+                truncated = truncated.detach().cpu().numpy()
+            else:
+                truncated = np.asarray(truncated)
+            if np.any(terminated) or np.any(truncated):
                 obs, info = env.reset()
 
             # 计算枪口位置和弹道信息
@@ -242,6 +275,7 @@ try:
 
         except Exception as step_error:
             print(f"[WARNING] Error at step {step}: {step_error}", flush=True)
+            traceback.print_exc()
             # Continue running despite step errors
             continue
 
