@@ -26,6 +26,7 @@ from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR, ISAACLAB_NUCLEUS_DIR
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
+from robot_lab.assets.deeprobotics import DEEPROBOTICS_Q20A_CFG
 import robot_lab.tasks.manager_based.locomotion.velocity.mdp as mdp
 
 ##
@@ -788,13 +789,14 @@ class LocomotionVelocityRoughEnvCfg(ManagerBasedRLEnvCfg):
         for attr in dir(self.rewards):
             if not attr.startswith("__"):
                 reward_attr = getattr(self.rewards, attr)
-                if not callable(reward_attr) and reward_attr.weight == 0:
+                if reward_attr is not None and not callable(reward_attr) and reward_attr.weight == 0:
                     setattr(self.rewards, attr, None)
 
 
 @configclass
 class TargetRangeEnvCfg(LocomotionVelocityRoughEnvCfg):
-    """基础靶场训练环境配置，可被具体机器人继承。"""
+
+    # 基础靶场训练环境配置，可被具体机器人继承
 
     scene: TargetRangeSceneCfg = TargetRangeSceneCfg(num_envs=1, env_spacing=240.0)
 
@@ -839,3 +841,100 @@ class TargetRangeEnvCfg(LocomotionVelocityRoughEnvCfg):
 
         if self.__class__.__name__ == "TargetRangeEnvCfg":
             self.disable_zero_weight_rewards()
+
+
+# ======================================
+# 【新增】Q20A射击稳定性任务配置（继承自原有速度配置）
+# ======================================
+@configclass
+class Q20AShootingSceneCfg(MySceneCfg):
+    """射击场景：继承原有地形场景,替换为平坦地面+目标板"""
+    # 【覆盖】地形改为平坦地面
+    terrain = TerrainImporterCfg(
+        prim_path="/World/ground",
+        terrain_type="plane",
+        collision_group=-1,
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            static_friction=1.0, dynamic_friction=1.0, restitution=0.0
+        ),
+    )
+    # 【覆盖】机器人改为Q20A
+    robot: ArticulationCfg = DEEPROBOTICS_Q20A_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    # 【删除】原有高度扫描器
+    height_scanner = None
+    height_scanner_base = None
+    # 【新增】目标板、枪口射线传感器
+    target = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/Target",
+        spawn=sim_utils.CuboidCfg(size=(0.02, 0.5, 0.5)),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(100.0, 0.0, 1.3)),
+    )
+    muzzle_ray_caster = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/GUN_MUZZLE",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.0)),
+        ray_alignment="base",
+        pattern_cfg=patterns.PinholeCameraPatternCfg(
+            focal_length=20.0,
+            horizontal_aperture=0.1,
+            height=1,
+            width=1,
+        ),
+        debug_vis=True,
+        mesh_prim_paths=["{ENV_REGEX_NS}/Target"],
+    )
+
+
+@configclass
+class Q20AShootingObservationsCfg(ObservationsCfg):
+    """射击任务观测：继承原有观测，新增瞄准相关"""
+    @configclass
+    class PolicyCfg(ObservationsCfg.PolicyCfg):
+        # 【删除】原有高度扫描
+        height_scan = None
+        # 【新增】射击专属观测
+        muzzle_aim_error = ObsTerm(
+            func=mdp.muzzle_aim_error,
+            params={"sensor_cfg": SceneEntityCfg("muzzle_ray_caster"), "target_cfg": SceneEntityCfg("target")},
+            clip=(-1.0, 1.0),
+            scale=1.0,
+        )
+        shooting_countdown = ObsTerm(
+            func=mdp.shooting_countdown,
+            clip=(-1.0, 1.0),
+            scale=1.0,
+        )
+    policy: PolicyCfg = PolicyCfg()
+    # 同理修改 CriticCfg...
+
+
+@configclass
+class Q20AShootingRewardsCfg(RewardsCfg):
+    """射击任务奖励：删除所有行走相关，新增射击专属"""
+    def __post_init__(self):
+        # 【清空所有原有奖励】
+        for attr in dir(self):
+            if not attr.startswith("__"):
+                setattr(self, attr, None)
+        # 【新增射击专属奖励】
+        self.is_terminated = RewTerm(func=mdp.is_terminated, weight=-100.0)
+        self.muzzle_aim_accuracy = RewTerm(func=mdp.muzzle_aim_accuracy, weight=10.0)
+        self.muzzle_stability_at_shooting = RewTerm(func=mdp.muzzle_stability_at_shooting, weight=30.0)
+        # ... 其他奖励
+
+
+@configclass
+class Q20AShootingStabilityEnvCfg(LocomotionVelocityRoughEnvCfg):
+    """射击任务主配置：继承自原有速度配置"""
+    # 【覆盖】场景
+    scene: Q20AShootingSceneCfg = Q20AShootingSceneCfg(num_envs=4096, env_spacing=2.5)
+    # 【覆盖】观测、奖励、事件、课程
+    observations: Q20AShootingObservationsCfg = Q20AShootingObservationsCfg()
+    rewards: Q20AShootingRewardsCfg = Q20AShootingRewardsCfg()
+    # ... 其他覆盖
+
+    def __post_init__(self):
+        super().__post_init__()
+        # 【新增】射击任务专属初始化
+        self.scene.height_scanner = None
+        self.curriculum.terrain_levels = None
+        # ... 其他清理

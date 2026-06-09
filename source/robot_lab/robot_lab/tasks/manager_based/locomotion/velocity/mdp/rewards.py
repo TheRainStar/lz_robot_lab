@@ -58,6 +58,35 @@ def track_ang_vel_z_exp(
     return reward
 
 
+def muzzle_aim_accuracy(env: ManagerBasedRLEnv, target_cfg: SceneEntityCfg = SceneEntityCfg("target")) -> torch.Tensor:
+    """Reward based on the aim accuracy of the muzzle ray toward the target."""
+    ray_caster = env.scene["muzzle_ray_caster"]
+    target_asset = env.scene[target_cfg.name]
+    ray_origins = ray_caster.data.pos_w
+    ray_dirs = ray_caster.data.dir_w
+    if ray_dirs.ndim == 3:
+        ray_dirs = ray_dirs.squeeze(1)
+    to_target = target_asset.data.pos_w - ray_origins
+    ray_dirs_normalized = torch.nn.functional.normalize(ray_dirs, dim=-1)
+    to_target_normalized = torch.nn.functional.normalize(to_target + 1e-6, dim=-1)
+    cos_angle = torch.sum(ray_dirs_normalized * to_target_normalized, dim=-1, keepdim=True)
+    return (1.0 + cos_angle) / 2.0
+
+
+def muzzle_stability_at_shooting(env: ManagerBasedRLEnv, window_before: float, window_after: float) -> torch.Tensor:
+    """Reward gun stability around shooting events based on angular velocity."""
+    ang_vel = env.scene["robot"].data.root_ang_vel_b[:, :2]
+    stability = torch.exp(-torch.sum(torch.square(ang_vel), dim=-1))
+    return stability
+
+
+def recoil_attitude_stability(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Reward attitude stability during recoil by penalizing torso angular drift."""
+    tilt_rate = env.scene["robot"].data.root_ang_vel_b[:, :2]
+    reward = torch.exp(-torch.sum(torch.square(tilt_rate), dim=-1))
+    return reward
+
+
 # 3. 在偏航对齐的机体坐标系下跟踪 xy 线速度
 # 用四元数将世界坐标系速度转换到偏航对齐坐标系，再计算误差并使用指数核映射为奖励：reward = exp(-lin_vel_error / std²)
 def track_lin_vel_xy_yaw_frame_exp(

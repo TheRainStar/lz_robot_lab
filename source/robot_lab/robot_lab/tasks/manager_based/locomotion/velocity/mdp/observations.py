@@ -42,3 +42,92 @@ def phase(env: ManagerBasedRLEnv, cycle_time: float) -> torch.Tensor:
     phase = env.episode_length_buf[:, None] * env.step_dt / cycle_time      # 2. 计算相位：(当前步数 × 仿真步长) / 周期时间 → 取值在 [0, 1) 之间循环
     phase_tensor = torch.cat([torch.sin(2 * torch.pi * phase), torch.cos(2 * torch.pi * phase)], dim=-1)      # 3. 用正弦和余弦编码相位（避免 0→1 跳变的不连续性）
     return phase_tensor     # 4. 返回相位张量（shape: [num_envs, 2]）
+
+
+def muzzle_aim_error(
+    env: ManagerBasedEnv,
+    sensor_cfg: SceneEntityCfg = SceneEntityCfg("muzzle_ray_caster"),
+    target_cfg: SceneEntityCfg = SceneEntityCfg("target"),
+) -> torch.Tensor:
+    """枪口瞄准误差观测。
+    
+    计算射线与目标之间的瞄准误差，用于引导射击任务的强化学习。
+    
+    Args:
+        env: 仿真环境实例。
+        sensor_cfg: 枪口射线传感器配置。
+        target_cfg: 目标配置。
+    
+    Returns:
+        瞄准误差张量，shape: [num_envs, 1]。范围 [-1, 1]。
+    """
+    # 获取射线传感器和目标资产
+    ray_caster = env.scene[sensor_cfg.name]
+    target_asset = env.scene[target_cfg.name]
+    
+    # 获取射线原点（枪口位置）
+    ray_origins = ray_caster.data.pos_w  # shape: [num_envs, 3]
+    
+    # 获取射线方向（枪口指向方向）
+    ray_dirs = ray_caster.data.dir_w  # shape: [num_envs, 1, 3] → squeeze to [num_envs, 3]
+    if ray_dirs.ndim == 3:
+        ray_dirs = ray_dirs.squeeze(1)
+    
+    # 获取目标位置
+    target_pos = target_asset.data.pos_w  # shape: [num_envs, 3]
+    
+    # 计算从射线原点到目标的向量
+    to_target = target_pos - ray_origins  # shape: [num_envs, 3]
+    
+    # 计算到目标的距离
+    dist_to_target = torch.norm(to_target, dim=-1, keepdim=True)  # shape: [num_envs, 1]
+    
+    # 归一化方向向量
+    ray_dirs_normalized = torch.nn.functional.normalize(ray_dirs, dim=-1)  # shape: [num_envs, 3]
+    to_target_normalized = torch.nn.functional.normalize(to_target + 1e-6, dim=-1)  # shape: [num_envs, 3]
+    
+    # 计算射线方向与目标方向的夹角余弦值（点积）
+    # 值为 1 表示方向相同（完全瞄准），值为 -1 表示方向相反
+    aim_error = torch.sum(ray_dirs_normalized * to_target_normalized, dim=-1, keepdim=True)  # shape: [num_envs, 1]
+    
+    # 转换为瞄准误差：1 - 夹角余弦值，这样 0 表示完全瞄准，2 表示方向相反
+    # 再除以 2，使得范围为 [0, 1]
+    aim_error = (1.0 - aim_error) / 2.0  # shape: [num_envs, 1]
+    
+    return aim_error
+
+
+def shooting_countdown(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """射击倒计时观测。
+    
+    返回标准化的倒计时，用于帮助智能体学习定时射击。
+    
+    Args:
+        env: 强化学习环境实例。
+    
+    Returns:
+        倒计时张量，shape: [num_envs, 1]。范围 [-1, 1]。
+    """
+    # 初始化倒计时缓冲区
+    if not hasattr(env, "shooting_countdown_buf"):
+        env.shooting_countdown_buf = torch.ones(env.num_envs, device=env.device, dtype=torch.float32)
+    
+    # 初始化射击周期参数（如果环境还没有设置）
+    if not hasattr(env, "shooting_period"):
+        env.shooting_period = 5.0  # 射击周期：5 秒
+        env.shooting_phase_reset = torch.randint(
+            0, int(env.shooting_period / env.step_dt), 
+            (env.num_envs,), 
+            device=env.device
+        ).float()
+    
+    # 更新倒计时
+    current_step = env.episode_length_buf % int(env.shooting_period / env.step_dt)
+    
+    # 计算当前周期内的进度（0 到 1）
+    progress = current_step.float() / (env.shooting_period / env.step_dt)
+    
+    # 转换为倒计时：-1（刚射过）→ +1（即将射击）
+    countdown = 2.0 * progress - 1.0  # shape: [num_envs]
+    
+    return countdown.unsqueeze(-1)  # shape: [num_envs, 1]
