@@ -42,13 +42,13 @@ parser.add_argument(
     "--play_random_target",
     action="store_true",
     default=False,
-    help="Shooting play: keep random target distance/azimuth on each reset (default: fixed target).",
+    help="Shooting play: random target distance/azimuth each reset (default for stage 14-25: same as training).",
 )
 parser.add_argument(
     "--play_curriculum_stage",
     type=int,
     default=None,
-    help="Shooting play: curriculum stage 1-8 (default: stage 2, no recoil; use 8 for full recoil stress test).",
+    help="Shooting play: curriculum stage 1-25 (default: stage 25, training-matched hardest scenario).",
 )
 parser.add_argument(
     "--play_target_azimuth_deg",
@@ -69,10 +69,16 @@ parser.add_argument(
     help="Shooting play: print mean aim cosine / error every 200 steps.",
 )
 parser.add_argument(
+    "--play_co_rotate",
+    action="store_true",
+    default=False,
+    help="Shooting play: force reset co-rotate yaw to target (training only uses this in stages 2-6).",
+)
+parser.add_argument(
     "--play_no_co_rotate",
     action="store_true",
     default=False,
-    help="Shooting play: do not co-rotate robot yaw to face target at reset (debug raw mis-aim).",
+    help="Shooting play: force no co-rotate at reset (default for stage 14-25 matches training).",
 )
 parser.add_argument(
     "--play_ray_debug",
@@ -228,7 +234,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.events.randomize_apply_external_force_torque = None
     if hasattr(env_cfg.events, "push_robot"):
         env_cfg.events.push_robot = None
-    # 射击任务 play：关闭自动课程；默认阶段 2（无后座力）便于稳定可视化
+    # 射击任务 play：关闭自动课程；默认阶段 8（与最高难度训练场景一致）
     if "ShootingStability" in task_name:
         env_cfg.curriculum = None
         if hasattr(env_cfg.events, "randomize_rigid_body_material"):
@@ -239,9 +245,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             env_cfg.scene.muzzle_ray_caster.update_period = control_dt
             if args_cli.play_ray_debug:
                 env_cfg.scene.muzzle_ray_caster.debug_vis = True
-        # 可视化：固定靶位，避免 reset 时随机跳变；随机化仍可在训练中使用
-        if not args_cli.play_random_target and hasattr(env_cfg.events, "reset_base"):
-            env_cfg.events.reset_base.params["target_distance_range"] = (100.0, 100.0)
 
     # disable velocity curriculum
     if env_cfg.curriculum is not None:
@@ -292,11 +295,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     if "ShootingStability" in task_name:
         from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
-            PLAY_CO_ROTATE_ROOT_YAW,
             PLAY_DEFAULT_CURRICULUM_STAGE,
+            PLAY_TRAINING_MATCH_STAGE_MIN,
             SHOOTING_CURRICULUM_NUM_STAGES,
             TARGET_AZIMUTH_RANGE_RAD,
-            TARGET_DISTANCE_M,
+            TARGET_DISTANCE_RANGE_M,
         )
         from robot_lab.tasks.manager_based.locomotion.shooting_stability.curriculums import (
             apply_shooting_curriculum_stage,
@@ -307,31 +310,57 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             play_stage = PLAY_DEFAULT_CURRICULUM_STAGE
         play_stage = int(max(1, min(play_stage, SHOOTING_CURRICULUM_NUM_STAGES)))
         apply_shooting_curriculum_stage(env.unwrapped, play_stage)
-        if not args_cli.play_no_co_rotate:
-            env.unwrapped.shooting_co_rotate_root_yaw = PLAY_CO_ROTATE_ROOT_YAW
-            if env.unwrapped.shooting_co_rotate_root_yaw:
-                env.unwrapped.shooting_preshape_hip_twist = False
 
-        if play_stage >= 4 and not args_cli.play_no_recoil:
-            print(
-                "[INFO] Shooting play: stage >= 4 enables periodic recoil; some envs may fall "
-                "(training base_fall about 0.2 percent). Use --play_no_recoil or --play_curriculum_stage 2 for a stable demo.",
-                flush=True,
-            )
-
-        has_azimuth_offset = play_stage >= 2
+        # 共转：默认沿用课程配置；仅 CLI 显式覆盖
+        if args_cli.play_co_rotate:
+            env.unwrapped.shooting_co_rotate_root_yaw = True
+            env.unwrapped.shooting_preshape_hip_twist = False
+        elif args_cli.play_no_co_rotate:
+            az_lo, az_hi = env.unwrapped.shooting_target_azimuth_range
+            env.unwrapped.shooting_co_rotate_root_yaw = False
+            env.unwrapped.shooting_preshape_hip_twist = (az_hi - az_lo) > 1e-6
 
         if hasattr(env.unwrapped, "shooting_play_azimuth_buf"):
             del env.unwrapped.shooting_play_azimuth_buf
-
-        env.unwrapped.shooting_preshape_hip_twist = False
 
         if args_cli.play_no_recoil:
             env.unwrapped.shooting_recoil_enabled = False
             env.unwrapped.shooting_recoil_force_range = (0.0, 0.0)
 
-        if not args_cli.play_random_target:
-            env.unwrapped.shooting_target_distance_range = (TARGET_DISTANCE_M, TARGET_DISTANCE_M)
+        training_match_reset = (
+            args_cli.play_random_target or play_stage >= PLAY_TRAINING_MATCH_STAGE_MIN
+        )
+        has_azimuth_offset = play_stage >= 2
+
+        if training_match_reset:
+            env.unwrapped.shooting_target_distance_range = TARGET_DISTANCE_RANGE_M
+            env.unwrapped.shooting_play_per_env_azimuth = False
+            if args_cli.play_target_azimuth_deg is not None:
+                az = math.radians(args_cli.play_target_azimuth_deg)
+                env.unwrapped.shooting_target_azimuth_range = (az, az)
+            elif has_azimuth_offset:
+                env.unwrapped.shooting_target_azimuth_range = TARGET_AZIMUTH_RANGE_RAD
+            if not env.unwrapped.shooting_co_rotate_root_yaw:
+                az_lo, az_hi = env.unwrapped.shooting_target_azimuth_range
+                env.unwrapped.shooting_preshape_hip_twist = (az_hi - az_lo) > 1e-6
+            recoil_lo, recoil_hi = env.unwrapped.shooting_recoil_force_range
+            recoil_note = (
+                "no recoil"
+                if args_cli.play_no_recoil
+                else f"recoil {recoil_lo:.0f}~{recoil_hi:.0f} N @ 80 ms"
+            )
+            co_note = "co-rotate" if env.unwrapped.shooting_co_rotate_root_yaw else "active aim (no co-rotate)"
+            print(
+                f"[INFO] Shooting play: stage {play_stage} training-matched | "
+                f"distance {TARGET_DISTANCE_RANGE_M[0]:.0f}~{TARGET_DISTANCE_RANGE_M[1]:.0f} m | "
+                f"azimuth ±2.5° per reset | {co_note} | {recoil_note}.",
+                flush=True,
+            )
+        elif not args_cli.play_random_target:
+            env.unwrapped.shooting_target_distance_range = (
+                TARGET_DISTANCE_RANGE_M[0],
+                TARGET_DISTANCE_RANGE_M[0],
+            )
             if args_cli.play_target_azimuth_deg is not None:
                 az = math.radians(args_cli.play_target_azimuth_deg)
                 env.unwrapped.shooting_target_azimuth_range = (az, az)
@@ -353,7 +382,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 if not env.unwrapped.shooting_co_rotate_root_yaw:
                     env.unwrapped.shooting_preshape_hip_twist = True
                 mode_desc = (
-                    "target ±2.5°"
+                    "target ±2.5° fixed per env"
                     + (" (root co-rotate)" if env.unwrapped.shooting_co_rotate_root_yaw else " (yaw=0, hip twist)")
                 )
             elif play_stage == 1:
@@ -366,16 +395,20 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 mode_desc = "azimuth 0°"
             recoil_note = " | no recoil" if args_cli.play_no_recoil else ""
             print(
-                f"[INFO] Shooting play: stage {play_stage}, distance={TARGET_DISTANCE_M} m, {mode_desc}{recoil_note}.",
+                f"[INFO] Shooting play: stage {play_stage}, distance={TARGET_DISTANCE_RANGE_M[0]:.0f} m, "
+                f"{mode_desc}{recoil_note}.",
                 flush=True,
             )
         else:
+            env.unwrapped.shooting_target_distance_range = TARGET_DISTANCE_RANGE_M
             env.unwrapped.shooting_play_per_env_azimuth = False
             if has_azimuth_offset:
                 env.unwrapped.shooting_target_azimuth_range = TARGET_AZIMUTH_RANGE_RAD
-                env.unwrapped.shooting_preshape_hip_twist = True
+            if not env.unwrapped.shooting_co_rotate_root_yaw:
+                az_lo, az_hi = env.unwrapped.shooting_target_azimuth_range
+                env.unwrapped.shooting_preshape_hip_twist = (az_hi - az_lo) > 1e-6
             print(
-                f"[INFO] Shooting play: random target each reset (stage {play_stage}, planted-feet twist).",
+                f"[INFO] Shooting play: random target each reset (stage {play_stage}, training-like).",
                 flush=True,
             )
 

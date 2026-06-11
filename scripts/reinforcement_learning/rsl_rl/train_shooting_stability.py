@@ -57,6 +57,15 @@ def parse_args():
         default=None,
         help="Experiment name for logs (default: deeprobotics_q25_shooting_hit_v2 for q25).",
     )
+    parser.add_argument(
+        "--finetune_active_aim",
+        action="store_true",
+        default=False,
+        help="Fine-tune stages 14-25 (active aim) from checkpoint; main training caps at stage 13.",
+    )
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume from a checkpoint.")
+    parser.add_argument("--load_run", type=str, default=None, help="Run folder name to resume from.")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file, e.g. model_20000.pt.")
     # 加入 Isaac Sim 启动参数，例如 --headless、--device、--port 等
     AppLauncher.add_app_launcher_args(parser)
     return parser.parse_args()
@@ -85,9 +94,17 @@ def main():
         RslRlVecEnvWrapper,
     )
     from rsl_rl.runners import OnPolicyRunner
+    from isaaclab_tasks.utils import get_checkpoint_path
+    from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
+        SHOOTING_FINETUNE_MAX_ITERATIONS,
+    )
+    from robot_lab.tasks.manager_based.locomotion.shooting_stability.curriculums import (
+        apply_shooting_curriculum_stage,
+    )
     from robot_lab.tasks.manager_based.locomotion.shooting_stability.shooting_stability_env_cfg import (
         Q20AShootingStabilityEnvCfg,
         Q25ShootingStabilityEnvCfg,
+        Q25ShootingStabilityFinetuneEnvCfg,
     )
 
     @configclass
@@ -95,7 +112,7 @@ def main():
         # 每个环境采样的步数，用于 PPO 的 rollout
         num_steps_per_env = 24
         # 最大训练迭代轮数
-        max_iterations = 30000
+        max_iterations = 50000
         # 保存模型的间隔（每多少 iteration 保存一次）
         save_interval = 100
         # 实验名称，用于日志和模型目录组织
@@ -135,16 +152,26 @@ def main():
 
     # 创建训练任务的环境配置
     if args.robot == "q25":
-        env_cfg = Q25ShootingStabilityEnvCfg()
-        default_experiment = "deeprobotics_q25_shooting_stability"
+        if args.finetune_active_aim:
+            env_cfg = Q25ShootingStabilityFinetuneEnvCfg()
+            default_experiment = "deeprobotics_q25_shooting_stability_finetune"
+        else:
+            env_cfg = Q25ShootingStabilityEnvCfg()
+            default_experiment = "deeprobotics_q25_shooting_stability"
     else:
         env_cfg = Q20AShootingStabilityEnvCfg()
         default_experiment = "deeprobotics_q20a_shooting_stability"
-    print(
-        "[INFO] Q25 shooting: lateral-miss aim + on_target_hit(aux); "
-        "promotion=feet_planted→aim_alignment_exp; high-stage demotes early, collapse resets.",
-        flush=True,
-    )
+    if args.robot == "q25" and args.finetune_active_aim:
+        print(
+            "[INFO] Q25 finetune: stages 14-25 (±1° → ±2.5° active aim + 2~22 N fixed recoil). "
+            "Requires --resume from a stage-13 checkpoint.",
+            flush=True,
+        )
+    else:
+        print(
+            "[INFO] Q25 main train: curriculum capped at stage 13; stages 14-25 use --finetune_active_aim.",
+            flush=True,
+        )
     env_cfg.scene.num_envs = args.num_envs
     print(f"[INFO] Robot: {args.robot}, recoil link: {'Load_sh_Link' if args.robot == 'q25' else 'GUN_MUZZLE'}")
     print(f"[INFO] Training with {env_cfg.scene.num_envs} parallel environments.")
@@ -155,8 +182,16 @@ def main():
     # 创建 RL 训练配置
     agent_cfg = Q20AShootingStabilityPpoCfg()
     agent_cfg.experiment_name = default_experiment
+    if args.finetune_active_aim and args.max_iterations is None:
+        agent_cfg.max_iterations = SHOOTING_FINETUNE_MAX_ITERATIONS
     if args.max_iterations is not None:
         agent_cfg.max_iterations = args.max_iterations
+    if args.resume:
+        agent_cfg.resume = True
+    if args.load_run is not None:
+        agent_cfg.load_run = args.load_run
+    if args.checkpoint is not None:
+        agent_cfg.load_checkpoint = args.checkpoint
     if args.experiment_name is not None:
         agent_cfg.experiment_name = args.experiment_name
     if args.run_name is not None:
@@ -177,11 +212,19 @@ def main():
     log_dir = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     if agent_cfg.run_name:
         log_dir += f"_{agent_cfg.run_name}"
-    log_dir = os.path.join(log_root_path, log_dir)
+    resume_path = None
+    if agent_cfg.resume:
+        resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
+        log_dir = os.path.dirname(resume_path)
+        print(f"[INFO] Resuming from checkpoint: {resume_path}", flush=True)
+    else:
+        log_dir = os.path.join(log_root_path, log_dir)
 
     # 将日志目录写入环境配置，并创建环境实例
     env_cfg.log_dir = log_dir
     env = ManagerBasedRLEnv(cfg=env_cfg, render_mode="rgb_array" if args.video else None)
+    if args.robot == "q25" and args.finetune_active_aim:
+        apply_shooting_curriculum_stage(env, env_cfg.shooting_curriculum_start_stage)
 
     # 可选视频录制包装
     if args.video:
@@ -200,6 +243,8 @@ def main():
 
     # 创建 PPO 训练 runner
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    if resume_path is not None:
+        runner.load(resume_path)
     # 记录当前文件所在 git 仓库信息，便于复现
     runner.add_git_repo_to_log(__file__)
 

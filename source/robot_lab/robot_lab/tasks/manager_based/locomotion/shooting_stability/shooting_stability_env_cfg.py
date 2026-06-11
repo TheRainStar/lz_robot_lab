@@ -57,6 +57,10 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     Q25_JOINT_POWER_WEIGHT,
     Q25_JOINT_TORQUES_L2_WEIGHT,
     Q25_JOINT_VEL_L2_WEIGHT,
+    SHOOTING_CURRICULUM_NUM_STAGES,
+    SHOOTING_FINETUNE_MIN_STAGE,
+    SHOOTING_FINETUNE_START_STAGE,
+    SHOOTING_MAIN_TRAIN_MAX_STAGE,
     TARGET_BOARD_SIZE_M,
     RECOIL_FORCE_RANGE_N,
     RECOIL_INTERVAL_S,
@@ -901,6 +905,11 @@ class Q25RewardsCfg(RewardsCfg):
 class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
     """Q25（q20b-yuan-v2_load）射击稳定性训练环境"""
 
+    # 主训练默认封顶阶段 13；微调时由 train 脚本覆盖为 14–25
+    shooting_train_max_stage: int = SHOOTING_MAIN_TRAIN_MAX_STAGE
+    shooting_curriculum_start_stage: int = 1
+    shooting_curriculum_min_stage: int = 1
+
     scene: TargetRangeSceneQ25Cfg = TargetRangeSceneQ25Cfg(num_envs=4096, env_spacing=2.5)
     observations: ObservationsCfg = ObservationsCfg()
     actions: Q25ActionsCfg = Q25ActionsCfg()
@@ -954,3 +963,12 @@ class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
             if "asset_cfg" in reward_term.params:
                 reward_term.params["asset_cfg"].body_names = [".*_foot"]
         self.rewards.undesired_contacts.params["sensor_cfg"].body_names = [r"^(?!.*_foot).*"]
+
+
+@configclass
+class Q25ShootingStabilityFinetuneEnvCfg(Q25ShootingStabilityEnvCfg):
+    """Q25 主动瞄准微调：从阶段 14 起，仅 14–25 晋级/回退。"""
+
+    shooting_train_max_stage: int = SHOOTING_CURRICULUM_NUM_STAGES
+    shooting_curriculum_start_stage: int = SHOOTING_FINETUNE_START_STAGE
+    shooting_curriculum_min_stage: int = SHOOTING_FINETUNE_MIN_STAGE

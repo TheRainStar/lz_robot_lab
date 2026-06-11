@@ -579,7 +579,10 @@ def apply_periodic_recoil_force(
     if not hasattr(env, "shooting_flag"):
         env.shooting_flag = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
-    recoil_magnitude = torch.empty(len(env_ids), 1, device=env.device).uniform_(force_low, force_high)
+    if abs(force_high - force_low) <= 1e-6:
+        recoil_magnitude = torch.full((len(env_ids), 1), force_high, device=env.device)
+    else:
+        recoil_magnitude = torch.empty(len(env_ids), 1, device=env.device).uniform_(force_low, force_high)
     force_vec = torch.zeros(len(env_ids), 6, device=env.device)
     # 枪口朝 +X，后座力固定沿 -X；课程只配置正数幅值，不再用正负号表示方向。
     force_vec[:, 0] = -recoil_magnitude.squeeze()

@@ -13,6 +13,7 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 
 from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
+    CURRICULUM_DEMOTE_FLOOR_STAGE_MAIN,
     CURRICULUM_HIGH_STAGE_DEMOTE_MEAN_EP_LEN,
     CURRICULUM_HIGH_STAGE_DEMOTE_START,
     CURRICULUM_DEMOTE_MEAN_EP_LEN,
@@ -20,8 +21,24 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     CURRICULUM_RESET_MEAN_EP_LEN,
     SHOOTING_CURRICULUM_NUM_STAGES,
     SHOOTING_CURRICULUM_STAGES,
+    SHOOTING_FINETUNE_MIN_STAGE,
+    SHOOTING_MAIN_TRAIN_MAX_STAGE,
     ShootingCurriculumStageCfg,
 )
+
+
+def _get_curriculum_limits(env: ManagerBasedRLEnv) -> tuple[int, int, int]:
+    """返回 (起始阶段, 最低回退阶段, 最高晋级阶段)。"""
+    cfg = getattr(env, "cfg", None)
+    start_stage = int(getattr(cfg, "shooting_curriculum_start_stage", 1) if cfg is not None else 1)
+    min_stage = int(getattr(cfg, "shooting_curriculum_min_stage", 1) if cfg is not None else 1)
+    max_stage = int(
+        getattr(cfg, "shooting_train_max_stage", SHOOTING_MAIN_TRAIN_MAX_STAGE) if cfg is not None else SHOOTING_MAIN_TRAIN_MAX_STAGE
+    )
+    max_stage = int(max(1, min(max_stage, SHOOTING_CURRICULUM_NUM_STAGES)))
+    start_stage = int(max(1, min(start_stage, max_stage)))
+    min_stage = int(max(1, min(min_stage, max_stage)))
+    return start_stage, min_stage, max_stage
 
 
 def _get_stage_cfg(stage: int) -> ShootingCurriculumStageCfg:
@@ -123,11 +140,14 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
         env.shooting_stage_enter_step = getattr(env, "common_step_counter", 0)
         env._stage_stable_checks = 0
         env._demote_stable_checks = 0
-        recoil_desc = (
-            "无"
-            if not env.shooting_recoil_enabled
-            else f"{cfg.recoil_force_range[0]:.0f}~{cfg.recoil_force_range[1]:.0f} N（固定 -X 方向）"
-        )
+        if not env.shooting_recoil_enabled:
+            recoil_desc = "无"
+        elif abs(cfg.recoil_force_range[0] - cfg.recoil_force_range[1]) <= 1e-6:
+            recoil_desc = f"{cfg.recoil_force_range[0]:.0f} N（固定 -X 方向）"
+        else:
+            recoil_desc = (
+                f"{cfg.recoil_force_range[0]:.0f}~{cfg.recoil_force_range[1]:.0f} N（固定 -X 方向）"
+            )
         az_lo, az_hi = cfg.target_azimuth_range
         az_desc = ""
         if az_lo != 0.0 or az_hi != 0.0:
@@ -162,8 +182,13 @@ def _maybe_demote_curriculum(env: ManagerBasedRLEnv, reset_ids: torch.Tensor, st
     if env._demote_stable_checks < checks_required:
         return stage
 
-    target_stage = max(stage - 1, 1)
-    if stage < CURRICULUM_HIGH_STAGE_DEMOTE_START and mean_ep_len < CURRICULUM_RESET_MEAN_EP_LEN:
+    _, min_stage, _ = _get_curriculum_limits(env)
+    target_stage = max(stage - 1, min_stage)
+    if min_stage >= SHOOTING_FINETUNE_MIN_STAGE:
+        target_stage = max(target_stage, SHOOTING_FINETUNE_MIN_STAGE)
+    elif stage >= 4:
+        target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE_MAIN)
+    if stage <= 3 and mean_ep_len < CURRICULUM_RESET_MEAN_EP_LEN:
         target_stage = 1
     print(
         f"[ShootingCurriculum] !!! 健康回退: mean_ep_len={mean_ep_len:.0f} < {demote_threshold:.0f} "
@@ -186,11 +211,12 @@ def shooting_progressive_curriculum(
     与 velocity/command_levels 一致：仅在 episode 结束的 env 上评估，
     使用 ``reward_manager._episode_sums[env_ids]``（在 reset 清零之前读取）。
     """
+    start_stage, _, max_stage = _get_curriculum_limits(env)
     if not hasattr(env, "shooting_curriculum_stage"):
-        apply_shooting_curriculum_stage(env, 1)
+        apply_shooting_curriculum_stage(env, start_stage)
 
     stage = int(env.shooting_curriculum_stage)
-    if stage >= SHOOTING_CURRICULUM_NUM_STAGES:
+    if stage >= max_stage:
         return float(stage)
 
     reset_ids = _normalize_reset_env_ids(env_ids, env.device)
@@ -198,7 +224,7 @@ def shooting_progressive_curriculum(
         return float(stage)
 
     stage = _maybe_demote_curriculum(env, reset_ids, stage)
-    if stage >= SHOOTING_CURRICULUM_NUM_STAGES:
+    if stage >= max_stage:
         return float(stage)
 
     cfg = _get_stage_cfg(stage)
@@ -233,8 +259,10 @@ def shooting_progressive_curriculum(
         env._stage_stable_checks = 0
 
     if env._stage_stable_checks >= cfg.stable_checks_required:
-        apply_shooting_curriculum_stage(env, stage + 1)
-        return float(stage + 1)
+        next_stage = min(stage + 1, max_stage)
+        if next_stage > stage:
+            apply_shooting_curriculum_stage(env, next_stage)
+            return float(next_stage)
 
     return float(stage)
 
