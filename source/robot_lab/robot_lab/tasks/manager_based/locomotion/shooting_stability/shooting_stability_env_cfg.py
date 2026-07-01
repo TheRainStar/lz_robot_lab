@@ -71,8 +71,6 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     TARGET_HEIGHT_M,
 )
 
-
-
 ##
 # 【修改】靶场场景配置
 ##
@@ -80,7 +78,7 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
 class TargetRangeSceneCfg(InteractiveSceneCfg):
     """Q20A射击靶场场景配置"""
 
-    # 地面配置（平坦靶场）
+    # 地面配置（平坦靶场，PhysX 无限平面 + Nucleus 材质）
     terrain = TerrainImporterCfg(
         prim_path="/World/ground",
         terrain_type="plane",
@@ -127,7 +125,7 @@ class TargetRangeSceneCfg(InteractiveSceneCfg):
     target = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/Target",
         spawn=sim_utils.CuboidCfg(
-            size=(0.02, 0.5, 0.5),
+            size=TARGET_BOARD_SIZE_M,
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(1.0, 0.0, 0.0), metallic=0.5),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
                 disable_gravity=True,
@@ -434,6 +432,32 @@ class RewardsCfg:
         func=shooting_mdp.base_xy_drift_l2,
         weight=0.0,
         params={"asset_cfg": SceneEntityCfg("robot")},
+    )
+    body_twist_planted = RewTerm(
+        func=shooting_mdp.body_twist_planted,
+        weight=0.0,
+        params={
+            "target_cfg": SceneEntityCfg("target"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*_FOOT"]),
+            "asset_cfg": SceneEntityCfg("robot", body_names=[".*_FOOT"]),
+            "aim_body_name": "GUN_MUZZLE",
+            "yaw_std": 0.10,
+            "foot_vel_std": 0.03,
+            "base_vel_std": 0.08,
+        },
+    )
+    body_twist_motion_planted = RewTerm(
+        func=shooting_mdp.body_twist_motion_planted,
+        weight=0.0,
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*_FOOT"]),
+            "asset_cfg": SceneEntityCfg("robot", body_names=[".*_FOOT"]),
+            "aim_body_name": "GUN_MUZZLE",
+            "yaw_rate_std": 0.12,
+            "yaw_rate_cap": 0.8,
+            "foot_vel_std": 0.03,
+            "base_vel_std": 0.08,
+        },
     )
     body_twist_aim_planted = RewTerm(
         func=shooting_mdp.body_twist_aim_planted,
@@ -802,6 +826,32 @@ class Q25RewardsCfg(RewardsCfg):
         weight=0.0,
         params={"asset_cfg": SceneEntityCfg("robot")},
     )
+    body_twist_planted = RewTerm(
+        func=shooting_mdp.body_twist_planted,
+        weight=0.0,
+        params={
+            "target_cfg": SceneEntityCfg("target"),
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*_foot"]),
+            "asset_cfg": SceneEntityCfg("robot", body_names=[".*_foot"]),
+            "aim_body_name": "Load_sh_Link",
+            "yaw_std": 0.10,
+            "foot_vel_std": 0.03,
+            "base_vel_std": 0.08,
+        },
+    )
+    body_twist_motion_planted = RewTerm(
+        func=shooting_mdp.body_twist_motion_planted,
+        weight=0.0,
+        params={
+            "sensor_cfg": SceneEntityCfg("contact_forces", body_names=[".*_foot"]),
+            "asset_cfg": SceneEntityCfg("robot", body_names=[".*_foot"]),
+            "aim_body_name": "Load_sh_Link",
+            "yaw_rate_std": 0.12,
+            "yaw_rate_cap": 0.8,
+            "foot_vel_std": 0.03,
+            "base_vel_std": 0.08,
+        },
+    )
     body_twist_aim_planted = RewTerm(
         func=shooting_mdp.body_twist_aim_planted,
         weight=0.0,
@@ -905,7 +955,7 @@ class Q25RewardsCfg(RewardsCfg):
 class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
     """Q25（q20b-yuan-v2_load）射击稳定性训练环境"""
 
-    # 主训练默认封顶阶段 13；微调时由 train 脚本覆盖为 14–25
+    # 主训练默认走完全部 26 阶段；--finetune_active_aim 可从阶段 15 checkpoint 续训
     shooting_train_max_stage: int = SHOOTING_MAIN_TRAIN_MAX_STAGE
     shooting_curriculum_start_stage: int = 1
     shooting_curriculum_min_stage: int = 1
@@ -950,6 +1000,8 @@ class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
             "feet_contact_without_cmd",
             "feet_planted_static",
             "feet_slide_static",
+            "body_twist_planted",
+            "body_twist_motion_planted",
             "body_twist_aim_planted",
             "feet_slide",
             "feet_stumble",
@@ -967,7 +1019,7 @@ class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
 
 @configclass
 class Q25ShootingStabilityFinetuneEnvCfg(Q25ShootingStabilityEnvCfg):
-    """Q25 主动瞄准微调：从阶段 14 起，仅 14–25 晋级/回退。"""
+    """Q25 微调：从阶段 15（主动瞄准）起，15–26 晋级/回退。"""
 
     shooting_train_max_stage: int = SHOOTING_CURRICULUM_NUM_STAGES
     shooting_curriculum_start_stage: int = SHOOTING_FINETUNE_START_STAGE

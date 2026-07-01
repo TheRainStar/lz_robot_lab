@@ -61,7 +61,7 @@ def parse_args():
         "--finetune_active_aim",
         action="store_true",
         default=False,
-        help="Fine-tune stages 14-25 (active aim) from checkpoint; main training caps at stage 13.",
+        help="Resume/finetune from stage 15+ checkpoint (--finetune_active_aim); default main train runs stages 1-26.",
     )
     parser.add_argument("--resume", action="store_true", default=False, help="Resume from a checkpoint.")
     parser.add_argument("--load_run", type=str, default=None, help="Run folder name to resume from.")
@@ -112,7 +112,7 @@ def main():
         # 每个环境采样的步数，用于 PPO 的 rollout
         num_steps_per_env = 24
         # 最大训练迭代轮数
-        max_iterations = 50000
+        max_iterations = 80_000
         # 保存模型的间隔（每多少 iteration 保存一次）
         save_interval = 100
         # 实验名称，用于日志和模型目录组织
@@ -163,13 +163,12 @@ def main():
         default_experiment = "deeprobotics_q20a_shooting_stability"
     if args.robot == "q25" and args.finetune_active_aim:
         print(
-            "[INFO] Q25 finetune: stages 14-25 (±1° → ±2.5° active aim + 2~22 N fixed recoil). "
-            "Requires --resume from a stage-13 checkpoint.",
+            "[INFO] Q25 finetune: resume from stage-15+ checkpoint, curriculum 15-26.",
             flush=True,
         )
     else:
         print(
-            "[INFO] Q25 main train: curriculum capped at stage 13; stages 14-25 use --finetune_active_aim.",
+            "[INFO] Q25 main train: full curriculum stages 1-26 (stage 14 twist → 15-26 twist+aim+recoil).",
             flush=True,
         )
     env_cfg.scene.num_envs = args.num_envs

@@ -101,7 +101,7 @@ def _aim_lateral_miss_m(
     aim_body_name: str = "Load_sh_Link",
     aim_forward_axis: tuple[float, float, float] = (1.0, 0.0, 0.0),
 ) -> torch.Tensor:
-    """枪口射线在靶距处的横向脱靶量（米）。<TARGET_HIT_RADIUS_M 才算穿过 0.5 m 靶板。"""
+    """枪口射线在靶距处的横向脱靶量（米）。<TARGET_HIT_RADIUS_M 才算穿过靶板宽向（500 mm）。"""
     origins, ray_dirs_n, dist = _aim_muzzle_pose(env, target_cfg, aim_body_name, aim_forward_axis)
     target_asset = env.scene[target_cfg.name]
     to_target_n = torch.nn.functional.normalize(target_asset.data.root_pos_w - origins + 1e-6, dim=-1)
@@ -401,6 +401,61 @@ def base_xy_drift_l2(
     return torch.linalg.norm(drift, dim=-1) * upright
 
 
+def body_twist_planted(
+    env: ManagerBasedRLEnv,
+    target_cfg: SceneEntityCfg,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    aim_body_name: str = "Load_sh_Link",
+    yaw_std: float = 0.10,
+    foot_vel_std: float = 0.03,
+    base_vel_std: float = 0.08,
+) -> torch.Tensor:
+    """足端贴地、机身近乎静止时，奖励枪口水平朝向对准靶心（本地 yaw 误差，不依赖 100 m 脱靶）。"""
+    planted = feet_planted_static(
+        env, sensor_cfg, asset_cfg, contact_force_threshold=1.0, foot_vel_std=foot_vel_std
+    )
+    robot: Articulation = env.scene[asset_cfg.name]
+    base_xy_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=-1)
+    still = torch.exp(-base_xy_speed / base_vel_std)
+    origins, ray_dirs_n, _ = _aim_muzzle_pose(env, target_cfg, aim_body_name=aim_body_name)
+    target_asset = env.scene[target_cfg.name]
+    to_target = target_asset.data.root_pos_w - origins
+    muzzle_yaw = torch.atan2(ray_dirs_n[:, 1], ray_dirs_n[:, 0])
+    target_yaw = torch.atan2(to_target[:, 1], to_target[:, 0])
+    yaw_err = torch.abs(math_utils.wrap_to_pi(target_yaw - muzzle_yaw))
+    align = torch.exp(-yaw_err / yaw_std)
+    upright = torch.clamp(-robot.data.projected_gravity_b[:, 2], 0.0, 1.0)
+    return planted * still * align * upright
+
+
+def body_twist_motion_planted(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    aim_body_name: str = "Load_sh_Link",
+    yaw_rate_std: float = 0.12,
+    yaw_rate_cap: float = 0.8,
+    foot_vel_std: float = 0.03,
+    base_vel_std: float = 0.08,
+) -> torch.Tensor:
+    """足端贴地、机身近乎静止时，奖励方位角（yaw）扭身运动；不要求对准靶。"""
+    planted = feet_planted_static(
+        env, sensor_cfg, asset_cfg, contact_force_threshold=1.0, foot_vel_std=foot_vel_std
+    )
+    robot: Articulation = env.scene[asset_cfg.name]
+    base_xy_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=-1)
+    still = torch.exp(-base_xy_speed / base_vel_std)
+    upright = torch.clamp(-robot.data.projected_gravity_b[:, 2], 0.0, 1.0)
+
+    body_id = _get_aim_body_ids(robot, aim_body_name)
+    yaw_rate = torch.abs(robot.data.body_ang_vel_w[:, body_id, 2])
+    motion = 1.0 - torch.exp(-yaw_rate / max(yaw_rate_std, 1e-6))
+    if yaw_rate_cap > 1e-6:
+        motion = motion * torch.exp(-torch.clamp(yaw_rate - yaw_rate_cap, min=0.0) / yaw_rate_cap)
+    return planted * still * motion * upright
+
+
 def body_twist_aim_planted(
     env: ManagerBasedRLEnv,
     target_cfg: SceneEntityCfg,
@@ -462,7 +517,7 @@ def on_target_hit(
     aim_body_name: str = "Load_sh_Link",
     hit_radius_m: float = TARGET_HIT_RADIUS_M,
 ) -> torch.Tensor:
-    """100 m 处横向脱靶 < hit_radius（默认 0.25 m）即视为穿过 0.5 m 靶板。"""
+    """100 m 处横向脱靶 < hit_radius（默认 0.25 m）即视为穿过 500 mm 宽靶板。"""
     miss_m = _aim_lateral_miss_m(env, target_cfg, aim_body_name=aim_body_name)
     return (miss_m < hit_radius_m).float()
 

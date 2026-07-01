@@ -42,19 +42,25 @@ parser.add_argument(
     "--play_random_target",
     action="store_true",
     default=False,
-    help="Shooting play: random target distance/azimuth each reset (default for stage 14-25: same as training).",
+    help="Shooting play: random target distance/azimuth each reset (default for stage 14-26: same as training).",
 )
 parser.add_argument(
     "--play_curriculum_stage",
     type=int,
     default=None,
-    help="Shooting play: curriculum stage 1-25 (default: stage 25, training-matched hardest scenario).",
+    help="Shooting play: curriculum stage 1-26 (default: stage 26, training-matched hardest scenario).",
 )
 parser.add_argument(
     "--play_target_azimuth_deg",
     type=float,
     default=None,
     help="Shooting play: fix target azimuth for all envs (deg, e.g. 0=正前方). Default: per-env ±2.5°.",
+)
+parser.add_argument(
+    "--play_straight_ahead",
+    action="store_true",
+    default=False,
+    help="Shooting play: 靶子固定在正前方 0°、距离 100 m（等价于 --play_target_azimuth_deg 0 且不用随机靶位）。",
 )
 parser.add_argument(
     "--play_no_recoil",
@@ -78,7 +84,7 @@ parser.add_argument(
     "--play_no_co_rotate",
     action="store_true",
     default=False,
-    help="Shooting play: force no co-rotate at reset (default for stage 14-25 matches training).",
+    help="Shooting play: force no co-rotate at reset (default for stage 14-26 matches training).",
 )
 parser.add_argument(
     "--play_ray_debug",
@@ -299,6 +305,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             PLAY_TRAINING_MATCH_STAGE_MIN,
             SHOOTING_CURRICULUM_NUM_STAGES,
             TARGET_AZIMUTH_RANGE_RAD,
+            TARGET_DISTANCE_M,
             TARGET_DISTANCE_RANGE_M,
         )
         from robot_lab.tasks.manager_based.locomotion.shooting_stability.curriculums import (
@@ -327,12 +334,44 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             env.unwrapped.shooting_recoil_enabled = False
             env.unwrapped.shooting_recoil_force_range = (0.0, 0.0)
 
-        training_match_reset = (
+        if args_cli.play_straight_ahead and args_cli.play_target_azimuth_deg is None:
+            args_cli.play_target_azimuth_deg = 0.0
+
+        play_fixed_target = args_cli.play_straight_ahead or (
+            args_cli.play_target_azimuth_deg is not None and not args_cli.play_random_target
+        )
+
+        training_match_reset = (not play_fixed_target) and (
             args_cli.play_random_target or play_stage >= PLAY_TRAINING_MATCH_STAGE_MIN
         )
         has_azimuth_offset = play_stage >= 2
 
-        if training_match_reset:
+        if play_fixed_target:
+            env.unwrapped.shooting_target_distance_range = (TARGET_DISTANCE_M, TARGET_DISTANCE_M)
+            az = math.radians(args_cli.play_target_azimuth_deg)
+            env.unwrapped.shooting_target_azimuth_range = (az, az)
+            env.unwrapped.shooting_play_per_env_azimuth = True
+            if not env.unwrapped.shooting_co_rotate_root_yaw:
+                env.unwrapped.shooting_preshape_hip_twist = abs(az) > 1e-6
+            env.unwrapped.shooting_play_azimuth_buf = torch.full(
+                (env.unwrapped.num_envs,),
+                az,
+                device=env.unwrapped.device,
+            )
+            recoil_lo, recoil_hi = env.unwrapped.shooting_recoil_force_range
+            recoil_note = (
+                "no recoil"
+                if args_cli.play_no_recoil
+                else f"recoil {recoil_lo:.0f}~{recoil_hi:.0f} N @ 80 ms"
+            )
+            co_note = "co-rotate" if env.unwrapped.shooting_co_rotate_root_yaw else "active aim (no co-rotate)"
+            print(
+                f"[INFO] Shooting play: stage {play_stage} fixed demo | "
+                f"distance {TARGET_DISTANCE_M:.0f} m | "
+                f"azimuth {args_cli.play_target_azimuth_deg:.1f}° | {co_note} | {recoil_note}.",
+                flush=True,
+            )
+        elif training_match_reset:
             env.unwrapped.shooting_target_distance_range = TARGET_DISTANCE_RANGE_M
             env.unwrapped.shooting_play_per_env_azimuth = False
             if args_cli.play_target_azimuth_deg is not None:
