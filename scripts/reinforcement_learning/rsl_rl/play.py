@@ -48,7 +48,7 @@ parser.add_argument(
     "--play_curriculum_stage",
     type=int,
     default=None,
-    help="Shooting play: curriculum stage 1-26 (default: stage 26, training-matched hardest scenario).",
+    help="Shooting play: curriculum stage 1..N (default: hardest stage = max recoil).",
 )
 parser.add_argument(
     "--play_target_azimuth_deg",
@@ -67,6 +67,12 @@ parser.add_argument(
     action="store_true",
     default=False,
     help="Shooting play: disable periodic recoil (便于只看瞄准).",
+)
+parser.add_argument(
+    "--play_record_aim_poses",
+    type=str,
+    default=None,
+    help="Shooting play: save aimed poses (joint pos, height, last action) for shoot training.",
 )
 parser.add_argument(
     "--play_log_aim_stats",
@@ -91,6 +97,31 @@ parser.add_argument(
     action="store_true",
     default=False,
     help="Shooting play: enable muzzle RayCaster hit markers (misses spam errors; use --play_log_aim_stats instead).",
+)
+parser.add_argument(
+    "--play_camera_follow",
+    action="store_true",
+    default=False,
+    help="Shooting play: attach viewport to the robot each step (default off; recoil makes this look like flicker).",
+)
+parser.add_argument(
+    "--play_telemetry_csv",
+    type=str,
+    default=None,
+    help="Shooting play: write rl_sar-compatible shooting telemetry CSV (path). "
+    "Use with --play_straight_ahead for sim2sim compare.",
+)
+parser.add_argument(
+    "--play_telemetry_interval",
+    type=float,
+    default=0.5,
+    help="Shooting play: telemetry CSV sample interval in seconds (default: 0.5).",
+)
+parser.add_argument(
+    "--play_telemetry_max_time",
+    type=float,
+    default=None,
+    help="Shooting play: stop after N seconds when telemetry CSV is enabled.",
 )
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
@@ -167,12 +198,20 @@ _Q25_SHOOTING_LOG_FALLBACKS = (
 )
 
 
+def _is_shooting_task(task_name: str) -> bool:
+    """ShootingStability / ShootingHold / ShootingTwist share play telemetry and curriculum helpers."""
+    return any(
+        name in task_name
+        for name in ("ShootingStability", "ShootingHold", "ShootingTwist", "ShootingAim", "ShootingShoot")
+    )
+
+
 def _resolve_rsl_rl_log_root(task_name: str, experiment_name: str) -> str:
     """解析 checkpoint 根目录；射击 Q25 在配置目录不存在时尝试已知回退名。"""
     primary = os.path.abspath(os.path.join("logs", "rsl_rl", experiment_name))
     if os.path.isdir(primary):
         return primary
-    if "ShootingStability" in task_name and "Q25" in task_name.upper():
+    if _is_shooting_task(task_name) and "Q25" in task_name.upper():
         for fallback in _Q25_SHOOTING_LOG_FALLBACKS:
             if fallback == experiment_name:
                 continue
@@ -185,6 +224,58 @@ def _resolve_rsl_rl_log_root(task_name: str, experiment_name: str) -> str:
                 )
                 return candidate
     return primary
+
+
+def _prepare_shooting_play_env_cfg(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg) -> None:
+    """Make shooting play watchable: static camera, visible target, no 30 s reset flash."""
+    num_envs = int(getattr(getattr(env_cfg, "scene", None), "num_envs", 1) or 1)
+    # Keep PhysX infinite plane (same as training). A generated triangle mesh looks flat
+    # but makes small feet chatter; that shows up as the whole robot wobbling.
+    if hasattr(env_cfg.scene, "bullet_trajectory") and env_cfg.scene.bullet_trajectory.spawn is not None:
+        env_cfg.scene.bullet_trajectory.spawn.collision_props = None
+        env_cfg.scene.bullet_trajectory.spawn.rigid_props = None
+    if num_envs <= 1:
+        # 单机：侧后方看向靶场，近处是机器人，视线沿 +X 拉向 100 m 靶
+        env_cfg.viewer.eye = (-3.5, -7.5, 2.6)
+        env_cfg.viewer.lookat = (18.0, 0.0, 1.0)
+        env_cfg.viewer.origin_type = "env"
+        env_cfg.viewer.env_index = 0
+    else:
+        # 多机：拉高、拉远，世界系看整列阵型 + 100 m 绿射线打到靶
+        env_cfg.scene.env_spacing = max(float(getattr(env_cfg.scene, "env_spacing", 2.5)), 4.0)
+        env_cfg.viewer.origin_type = "world"
+        grid = math.ceil(math.sqrt(num_envs))
+        span = grid * float(env_cfg.scene.env_spacing)
+        env_cfg.viewer.eye = (-8.0 - 0.2 * span, -16.0 - 0.7 * span, 6.0 + 0.3 * span)
+        env_cfg.viewer.lookat = (22.0, 0.0, 1.2)
+    # 30 s timeout 会整屏闪一下；演示只在摔倒时 reset
+    if hasattr(env_cfg, "terminations") and hasattr(env_cfg.terminations, "time_out"):
+        env_cfg.terminations.time_out = None
+
+
+def _set_viewport_far_clip(cam_prim_path: str, far_m: float = 500.0) -> None:
+    """Keep the 100 m target inside the perspective camera far plane."""
+    try:
+        import omni.usd
+        from pxr import Gf, Sdf, UsdGeom
+
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        prim = stage.GetPrimAtPath(Sdf.Path(str(cam_prim_path)))
+        if not prim.IsValid():
+            return
+        cam = UsdGeom.Camera(prim)
+        current = cam.GetClippingRangeAttr().Get()
+        near_m = float(current[0]) if current is not None else 0.1
+        near_m = min(near_m, 0.1)
+        cam.GetClippingRangeAttr().Set(Gf.Vec2f(near_m, far_m))
+        print(
+            f"[INFO] Viewport far clip {cam_prim_path}: near={near_m:.2f} m far={far_m:.0f} m.",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[WARNING] Could not extend viewport far clip: {exc}", flush=True)
 
 
 def _print_available_runs(log_root_path: str) -> None:
@@ -218,7 +309,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # override configurations with non-hydra CLI arguments
     agent_cfg: RslRlBaseRunnerCfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
-    env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else 64
+    is_shooting = _is_shooting_task(task_name)
+    if args_cli.num_envs is not None:
+        env_cfg.scene.num_envs = args_cli.num_envs
+    elif is_shooting:
+        # GUI + 100 m beams: 64 often dies in scene clone / Nucleus plane load.
+        env_cfg.scene.num_envs = 16
+    else:
+        env_cfg.scene.num_envs = 64
+    if is_shooting:
+        _prepare_shooting_play_env_cfg(env_cfg)
+        print(
+            f"[INFO] Shooting play: {env_cfg.scene.num_envs} robots "
+            "(override with --num_envs N; 16/32 is the stable GUI range).",
+            flush=True,
+        )
 
     # set the environment seed
     # note: certain randomizations occur in the environment initialization so we set the seed here
@@ -227,8 +332,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     # spawn the robot randomly in the grid (instead of their terrain levels)
     env_cfg.scene.terrain.max_init_terrain_level = None
-    # reduce the number of terrains to save memory
-    if env_cfg.scene.terrain.terrain_generator is not None:
+    # reduce the number of terrains to save memory (do not shrink the shooting play mesh plane)
+    if (not is_shooting) and env_cfg.scene.terrain.terrain_generator is not None:
         env_cfg.scene.terrain.terrain_generator.num_rows = 5
         env_cfg.scene.terrain.terrain_generator.num_cols = 5
         env_cfg.scene.terrain.terrain_generator.curriculum = False
@@ -240,8 +345,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.events.randomize_apply_external_force_torque = None
     if hasattr(env_cfg.events, "push_robot"):
         env_cfg.events.push_robot = None
-    # 射击任务 play：关闭自动课程；默认阶段 8（与最高难度训练场景一致）
-    if "ShootingStability" in task_name:
+    # 射击任务 play：关闭自动课程，固定 CLI/默认阶段（hold=13，twist/full=最高阶段）
+    if _is_shooting_task(task_name):
         env_cfg.curriculum = None
         if hasattr(env_cfg.events, "randomize_rigid_body_material"):
             env_cfg.events.randomize_rigid_body_material = None
@@ -299,11 +404,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # create isaac environment
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
 
-    if "ShootingStability" in task_name:
+    if _is_shooting_task(task_name):
         from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
             PLAY_DEFAULT_CURRICULUM_STAGE,
             PLAY_TRAINING_MATCH_STAGE_MIN,
+            SHOOTING_AIM_MAX_STAGE,
             SHOOTING_CURRICULUM_NUM_STAGES,
+            SHOOTING_HOLD_MAX_STAGE,
+            SHOOTING_SHOOT_MAX_STAGE,
             TARGET_AZIMUTH_RANGE_RAD,
             TARGET_DISTANCE_M,
             TARGET_DISTANCE_RANGE_M,
@@ -314,7 +422,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
         play_stage = args_cli.play_curriculum_stage
         if play_stage is None:
-            play_stage = PLAY_DEFAULT_CURRICULUM_STAGE
+            if "ShootingAim" in task_name:
+                play_stage = SHOOTING_AIM_MAX_STAGE
+            elif "ShootingShoot" in task_name or "ShootingHold" in task_name:
+                play_stage = SHOOTING_SHOOT_MAX_STAGE if "ShootingShoot" in task_name else SHOOTING_HOLD_MAX_STAGE
+            else:
+                play_stage = PLAY_DEFAULT_CURRICULUM_STAGE
         play_stage = int(max(1, min(play_stage, SHOOTING_CURRICULUM_NUM_STAGES)))
         apply_shooting_curriculum_stage(env.unwrapped, play_stage)
 
@@ -453,7 +566,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
         # gym.make() 内部已 reset 一次，但早于上方 play 靶位/方位设置；必须再 reset 才能把靶子摆到正确位置。
         env.unwrapped.reset()
+        _set_viewport_far_clip(getattr(env_cfg.viewer, "cam_prim_path", "/OmniverseKit_Persp"))
         print("[INFO] Shooting play: applied env reset with play target/azimuth settings.", flush=True)
+        print(
+            "[INFO] Shooting play viewport: static camera (no recoil follow), "
+            f"{env.unwrapped.num_envs} envs, 100 m muzzle beam to target, no 30 s timeout.",
+            flush=True,
+        )
 
     # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
@@ -472,7 +591,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
     # wrap around environment for rsl-rl
-    env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+    # 射击训练脚本把动作裁到 ±1.0；agent yaml 默认 clip_actions=None，play 不裁会把关节打飞
+    clip_actions = agent_cfg.clip_actions
+    if is_shooting and clip_actions is None:
+        clip_actions = 1.0
+    env = RslRlVecEnvWrapper(env, clip_actions=clip_actions)
+    if is_shooting:
+        print(f"[INFO] Shooting play clip_actions={clip_actions}.", flush=True)
 
     print(f"[INFO]: Loading model checkpoint from: {resume_path}")
     # load previously trained model
@@ -511,14 +636,52 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     dt = env.unwrapped.step_dt
 
-    log_aim = args_cli.play_log_aim_stats and "ShootingStability" in task_name
+    pose_recorder = None
+    if args_cli.play_record_aim_poses:
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.aim_pose_bank import AimPoseRecorder
+
+        pose_recorder = AimPoseRecorder(args_cli.play_record_aim_poses)
+        print(
+            f"[INFO] Recording aimed poses to {args_cli.play_record_aim_poses} "
+            "(lateral miss < 0.25 m for 0.3 s, feet not moving).",
+            flush=True,
+        )
+
+    log_aim = args_cli.play_log_aim_stats and _is_shooting_task(task_name)
     if log_aim:
         from isaaclab.managers import SceneEntityCfg
+        from isaaclab.utils import math as math_utils
         from robot_lab.tasks.manager_based.locomotion.shooting_stability import mdp as shooting_mdp
 
         from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
             TARGET_HIT_RADIUS_M,
         )
+
+        def _pct(t, q):
+            return torch.quantile(t, q).item()
+
+        def _muzzle_yaw_err_deg():
+            """枪口水平指向与靶心方位的 yaw 误差（度），区分"瞄不准"(均值大) vs "瞄了但抖"(均值小、p90 大)。"""
+            origins, ray_dirs_n, _ = shooting_mdp._aim_muzzle_pose(
+                env.unwrapped, SceneEntityCfg("target"), aim_body_name="Load_sh_Link"
+            )
+            to_target = env.unwrapped.scene["target"].data.root_pos_w - origins
+            muzzle_yaw = torch.atan2(ray_dirs_n[:, 1], ray_dirs_n[:, 0])
+            target_yaw = torch.atan2(to_target[:, 1], to_target[:, 0])
+            return torch.rad2deg(torch.abs(math_utils.wrap_to_pi(target_yaw - muzzle_yaw)))
+
+        def _muzzle_pitch_err_deg():
+            """枪口俯仰与靶心仰角之差（度）。yaw 很小但 miss 很大时通常是 pitch。"""
+            origins, ray_dirs_n, _ = shooting_mdp._aim_muzzle_pose(
+                env.unwrapped, SceneEntityCfg("target"), aim_body_name="Load_sh_Link"
+            )
+            to_target = env.unwrapped.scene["target"].data.root_pos_w - origins
+            muzzle_el = torch.atan2(ray_dirs_n[:, 2], torch.linalg.norm(ray_dirs_n[:, :2], dim=-1))
+            target_el = torch.atan2(to_target[:, 2], torch.linalg.norm(to_target[:, :2], dim=-1))
+            return torch.rad2deg(target_el - muzzle_el)
+
+        def _scalar_std(t: torch.Tensor) -> float:
+            return 0.0 if t.numel() <= 1 else t.std().item()
 
         def _mean_aim_stats():
             miss_m = shooting_mdp._aim_lateral_miss_m(
@@ -533,44 +696,93 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
                 SceneEntityCfg("target"),
                 aim_body_name="Load_sh_Link",
             )
+            yaw_err = _muzzle_yaw_err_deg()
+            pitch_err = _muzzle_pitch_err_deg()
+            height = env.unwrapped.scene["robot"].data.root_pos_w[:, 2]
             az = getattr(env.unwrapped, "shooting_play_azimuth_buf", None)
             az_str = ""
             if az is not None:
-                az_str = f", target_az_deg={torch.rad2deg(az).mean().item():.2f}"
+                az_str = f", target_az_deg={torch.rad2deg(az).abs().mean().item():.2f}"
             return (
-                f"[AimStats] lateral_miss_m={miss_m.mean().item():.3f} (hit if <{TARGET_HIT_RADIUS_M}), "
-                f"on_target={on_target * 100:.1f}%, ray_hit={ray_hit * 100:.1f}%, "
-                f"cos={aim_cos.mean().item():.4f} (diag only){az_str}"
+                f"[AimStats] lateral_miss_m: mean={miss_m.mean().item():.3f} "
+                f"p50={_pct(miss_m, 0.5):.3f} p90={_pct(miss_m, 0.9):.3f} (hit if <{TARGET_HIT_RADIUS_M}), "
+                f"on_target={on_target * 100:.1f}%, ray_hit={ray_hit * 100:.1f}%\n"
+                f"           muzzle_yaw_err_deg: mean={yaw_err.mean().item():.3f} "
+                f"p50={_pct(yaw_err, 0.5):.3f} p90={_pct(yaw_err, 0.9):.3f} std={_scalar_std(yaw_err):.3f} "
+                f"(hit needs <~0.14 deg @100 m), cos={aim_cos.mean().item():.4f}{az_str}\n"
+                f"           muzzle_pitch_err_deg: mean={pitch_err.mean().item():.3f} "
+                f"p50={_pct(pitch_err, 0.5):.3f} p90={_pct(pitch_err, 0.9):.3f}, "
+                f"root_z={height.mean().item():.3f} m"
             )
 
     # reset environment (get_observations() does not run reset events)
     obs, _ = env.reset()
     timestep = 0
+    telemetry_writer = None
+    if args_cli.play_telemetry_csv and _is_shooting_task(task_name):
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.play_telemetry import (
+            ShootingTelemetryWriter,
+        )
+
+        telemetry_path = args_cli.play_telemetry_csv
+        telemetry_writer = ShootingTelemetryWriter(
+            telemetry_path,
+            interval_s=args_cli.play_telemetry_interval,
+            aim_body_name="Load_sh_Link" if "Q25" in task_name.upper() else "GUN_MUZZLE",
+        )
+        telemetry_writer.maybe_write(env.unwrapped, t_s=0.0)
+        print(
+            f"[INFO] Shooting play telemetry enabled for task={task_name}, "
+            f"max_time={args_cli.play_telemetry_max_time}",
+            flush=True,
+        )
+
     # simulate environment
-    while simulation_app.is_running():
-        start_time = time.time()
-        # run everything in inference mode
-        with torch.inference_mode():
-            # agent stepping
-            actions = policy(obs)
-            # actions = torch.zeros_like(actions)
-            # env stepping
-            obs, _, dones, _ = env.step(actions)
-            # reset recurrent states for episodes that have terminated
-            policy_nn.reset(dones)
-            if log_aim and timestep % 200 == 0:
-                print(_mean_aim_stats(), flush=True)
-        timestep += 1
-        if args_cli.video and timestep >= args_cli.video_length:
-            break
+    try:
+        while simulation_app.is_running():
+            start_time = time.time()
+            # run everything in inference mode
+            with torch.inference_mode():
+                # agent stepping
+                actions = policy(obs)
+                # actions = torch.zeros_like(actions)
+                # env stepping
+                obs, _, dones, _ = env.step(actions)
+                # reset recurrent states for episodes that have terminated
+                policy_nn.reset(dones)
+                if pose_recorder is not None:
+                    pose_recorder.update(env.unwrapped, actions, dones)
+                if log_aim and timestep % 200 == 0:
+                    print(_mean_aim_stats(), flush=True)
+                if telemetry_writer is not None:
+                    telemetry_writer.maybe_write(env.unwrapped, t_s=(timestep + 1) * dt)
+            timestep += 1
+            if pose_recorder is not None and timestep % 200 == 0:
+                pose_recorder.save()
+                print(f"[INFO] Aimed poses recorded so far: {pose_recorder.count}", flush=True)
+            if args_cli.video and timestep >= args_cli.video_length:
+                break
+            if (
+                telemetry_writer is not None
+                and args_cli.play_telemetry_max_time is not None
+                and (timestep * dt) >= args_cli.play_telemetry_max_time
+            ):
+                print(
+                    f"[INFO] Reached --play_telemetry_max_time={args_cli.play_telemetry_max_time}s, stopping.",
+                    flush=True,
+                )
+                break
 
-        if args_cli.keyboard:
-            camera_follow(env)
+            if args_cli.keyboard or (is_shooting and args_cli.play_camera_follow):
+                camera_follow(env)
 
-        # time delay for real-time evaluation
-        sleep_time = dt - (time.time() - start_time)
-        if args_cli.real_time and sleep_time > 0:
-            time.sleep(sleep_time)
+            # time delay for real-time evaluation
+            sleep_time = dt - (time.time() - start_time)
+            if args_cli.real_time and sleep_time > 0:
+                time.sleep(sleep_time)
+    finally:
+        if pose_recorder is not None:
+            pose_recorder.save()
 
     # close the simulator
     env.close()

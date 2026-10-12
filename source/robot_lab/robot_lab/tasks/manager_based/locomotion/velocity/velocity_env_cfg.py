@@ -123,7 +123,7 @@ class TargetRangeSceneCfg(MySceneCfg):
     bullet_trajectory = AssetBaseCfg(
         prim_path="{ENV_REGEX_NS}/BulletTrajectory",
         spawn=sim_utils.CuboidCfg(
-            size=(100.0, 0.05, 0.05),  # 100m长的细射线 (length_x, width_y, height_z)
+            size=(100.0, 0.015, 0.015),  # 100m 长、15 mm 截面，细射线 (length_x, width_y, height_z)
             visual_material=sim_utils.PreviewSurfaceCfg(
                 diffuse_color=(0.0, 1.0, 0.0),  # 绿色 
                 metallic=1.0,  # 完全金属质感

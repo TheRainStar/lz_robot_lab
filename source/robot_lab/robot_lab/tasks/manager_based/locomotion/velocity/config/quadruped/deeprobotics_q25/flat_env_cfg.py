@@ -15,6 +15,7 @@ class DeeproboticsQ25FlatEnvCfg(DeeproboticsQ25RoughEnvCfg):
         self.scene.terrain.terrain_type = "plane"
         self.scene.terrain.terrain_generator = None
         self.scene.height_scanner = None
+        self.scene.height_scanner_base = None
         self.observations.policy.height_scan = None
         self.observations.critic.height_scan = None
         self.curriculum.terrain_levels = None

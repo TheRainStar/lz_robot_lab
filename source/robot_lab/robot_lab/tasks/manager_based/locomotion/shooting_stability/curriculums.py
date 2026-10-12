@@ -13,11 +13,20 @@ import torch
 from isaaclab.envs import ManagerBasedRLEnv
 
 from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
+    CURRICULUM_COLLAPSE_EP_LEN_EMA,
+    CURRICULUM_COLLAPSE_ESCAPE_STABLE_CHECKS,
+    CURRICULUM_COLLAPSE_SHORT_EP_FRACTION,
+    CURRICULUM_DEMOTE_COOLDOWN_ENV_STEPS,
+    CURRICULUM_DEMOTE_EP_LEN_EMA_BETA,
     CURRICULUM_DEMOTE_FLOOR_STAGE14,
+    CURRICULUM_DEMOTE_FLOOR_STAGE_ACTIVE_AIM,
     CURRICULUM_DEMOTE_FLOOR_STAGE_MAIN,
     CURRICULUM_DEMOTE_FLOOR_STAGE_RECOIL_HIGH,
-    CURRICULUM_DEMOTE_FLOOR_STAGE_TWIST,
+    CURRICULUM_DEMOTE_FLOOR_STAGE_RECOIL_TWIST,
+    CURRICULUM_DEMOTE_PEAK_STAGE_RECOIL_TWIST,
+    CURRICULUM_DEMOTE_SHORT_EP_FRACTION,
     CURRICULUM_HIGH_STAGE_DEMOTE_MEAN_EP_LEN,
+    CURRICULUM_HIGH_STAGE_DEMOTE_STABLE_CHECKS,
     CURRICULUM_HIGH_STAGE_DEMOTE_START,
     CURRICULUM_MAX_DEMOTES_PER_ITER,
     CURRICULUM_RECOIL_DEMOTE_START,
@@ -26,32 +35,49 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     CURRICULUM_EARLY_STAGE_DEMOTE_MAX,
     CURRICULUM_EARLY_STAGE_DEMOTE_STABLE_CHECKS,
     CURRICULUM_RESET_MEAN_EP_LEN,
-    SHOOTING_CURRICULUM_NUM_STAGES,
+    SHOOTING_AIM_CURRICULUM_STAGES,
     SHOOTING_CURRICULUM_STAGES,
+    SHOOTING_SHOOT_CURRICULUM_STAGES,
+    SHOOTING_SHOOT_HARD_START_STAGE,
     SHOOTING_CURRICULUM_STEPS_PER_ITER,
     SHOOTING_FINETUNE_MIN_STAGE,
     SHOOTING_MAIN_TRAIN_MAX_STAGE,
+    SHOOTING_TWIST_STAND_STILL_START_STAGE,
+    SHOOTING_TWIST_STAND_STILL_WEIGHT,
+    SHOOTING_TWIST_START_STAGE,
     ShootingCurriculumStageCfg,
 )
+
+
+def _curriculum_stages(env: ManagerBasedRLEnv | None) -> tuple[ShootingCurriculumStageCfg, ...]:
+    """瞄准项目用独立的无后座课程表，其它项目用 1–30 主课程。"""
+    cfg = getattr(env, "cfg", None) if env is not None else None
+    if cfg is not None and getattr(cfg, "shooting_use_aim_curriculum", False):
+        return SHOOTING_AIM_CURRICULUM_STAGES
+    if cfg is not None and getattr(cfg, "shooting_use_shoot_curriculum", False):
+        return SHOOTING_SHOOT_CURRICULUM_STAGES
+    return SHOOTING_CURRICULUM_STAGES
 
 
 def _get_curriculum_limits(env: ManagerBasedRLEnv) -> tuple[int, int, int]:
     """返回 (起始阶段, 最低回退阶段, 最高晋级阶段)。"""
     cfg = getattr(env, "cfg", None)
+    table_len = len(_curriculum_stages(env))
     start_stage = int(getattr(cfg, "shooting_curriculum_start_stage", 1) if cfg is not None else 1)
     min_stage = int(getattr(cfg, "shooting_curriculum_min_stage", 1) if cfg is not None else 1)
     max_stage = int(
         getattr(cfg, "shooting_train_max_stage", SHOOTING_MAIN_TRAIN_MAX_STAGE) if cfg is not None else SHOOTING_MAIN_TRAIN_MAX_STAGE
     )
-    max_stage = int(max(1, min(max_stage, SHOOTING_CURRICULUM_NUM_STAGES)))
+    max_stage = int(max(1, min(max_stage, table_len)))
     start_stage = int(max(1, min(start_stage, max_stage)))
     min_stage = int(max(1, min(min_stage, max_stage)))
     return start_stage, min_stage, max_stage
 
 
-def _get_stage_cfg(stage: int) -> ShootingCurriculumStageCfg:
-    idx = max(0, min(stage - 1, SHOOTING_CURRICULUM_NUM_STAGES - 1))
-    return SHOOTING_CURRICULUM_STAGES[idx]
+def _get_stage_cfg(stage: int, env: ManagerBasedRLEnv | None = None) -> ShootingCurriculumStageCfg:
+    table = _curriculum_stages(env)
+    idx = max(0, min(stage - 1, len(table) - 1))
+    return table[idx]
 
 
 def _curriculum_iter_id(env: ManagerBasedRLEnv) -> int:
@@ -79,22 +105,82 @@ def _record_demote_this_iter(env: ManagerBasedRLEnv) -> None:
 
 
 def _demote_stable_checks_required(stage: int) -> int:
-    """阶段 2–3 需更多连续低 ep_len 才 demote，降低 reset 批次抖动误触发。"""
+    """阶段 2–3 / 15+ 需更多连续坏批次才 demote，降低 reset 批次抖动误触发。"""
     if stage <= CURRICULUM_EARLY_STAGE_DEMOTE_MAX:
         return CURRICULUM_EARLY_STAGE_DEMOTE_STABLE_CHECKS
     if stage >= CURRICULUM_HIGH_STAGE_DEMOTE_START:
-        return 1
+        return CURRICULUM_HIGH_STAGE_DEMOTE_STABLE_CHECKS
     return CURRICULUM_DEMOTE_STABLE_CHECKS
 
 
-def _demote_target_stage(env: ManagerBasedRLEnv, stage: int, mean_ep_len: float) -> int:
-    """计算单次 demote 的目标阶段（含各段 floor 与严重塌陷规则）。"""
+def _demote_threshold_for_stage(stage: int) -> float:
+    if stage >= CURRICULUM_HIGH_STAGE_DEMOTE_START or stage >= CURRICULUM_RECOIL_DEMOTE_START:
+        return CURRICULUM_HIGH_STAGE_DEMOTE_MEAN_EP_LEN
+    return CURRICULUM_DEMOTE_MEAN_EP_LEN
+
+
+def _update_demote_health_stats(
+    env: ManagerBasedRLEnv, reset_ids: torch.Tensor, demote_threshold: float
+) -> tuple[float, float, float]:
+    """更新 demote 用健康统计。
+
+    返回 (batch_mean_ep_len, short_ep_fraction, ep_len_ema)。
+    短 episode 更常进入 reset_ids，故 demote 不能只看 batch 均值。
+    """
+    ep_lens = env.episode_length_buf[reset_ids].float()
+    batch_mean = float(torch.mean(ep_lens).item())
+    short_frac = float(torch.mean((ep_lens < demote_threshold).float()).item())
+    beta = CURRICULUM_DEMOTE_EP_LEN_EMA_BETA
+    prev = getattr(env, "_shooting_ep_len_ema", None)
+    ema = batch_mean if prev is None else (beta * float(prev) + (1.0 - beta) * batch_mean)
+    env._shooting_ep_len_ema = ema
+    env._shooting_last_short_ep_frac = short_frac
+    return batch_mean, short_frac, ema
+
+
+def _demote_cooldown_active(env: ManagerBasedRLEnv) -> bool:
+    until = int(getattr(env, "_shooting_demote_cooldown_until_step", 0))
+    return int(getattr(env, "common_step_counter", 0)) < until
+
+
+def _arm_demote_cooldown(env: ManagerBasedRLEnv) -> None:
+    now = int(getattr(env, "common_step_counter", 0))
+    env._shooting_demote_cooldown_until_step = now + int(CURRICULUM_DEMOTE_COOLDOWN_ENV_STEPS)
+
+
+def _is_severe_collapse(ep_len_ema: float, short_frac: float) -> bool:
+    """几乎全体摔倒：允许绕过峰值 floor，退回 15 学站稳。"""
+    return ep_len_ema < CURRICULUM_COLLAPSE_EP_LEN_EMA and short_frac >= CURRICULUM_COLLAPSE_SHORT_EP_FRACTION
+
+
+def _demote_target_stage(
+    env: ManagerBasedRLEnv,
+    stage: int,
+    mean_ep_len: float,
+    *,
+    severe_collapse: bool = False,
+) -> int:
+    """计算单次 demote 的目标阶段（含各段 floor、峰值 floor 与严重塌陷规则）。"""
     _, min_stage, _ = _get_curriculum_limits(env)
     target_stage = max(stage - 1, min_stage)
+    cfg = getattr(env, "cfg", None)
+    if cfg is not None and getattr(cfg, "shooting_use_shoot_curriculum", False):
+        # 难姿态段失败时留在难姿态的最低后座，不退回「容易姿态 + 22 N」。
+        if stage >= SHOOTING_SHOOT_HARD_START_STAGE:
+            target_stage = max(target_stage, SHOOTING_SHOOT_HARD_START_STAGE)
+        return int(target_stage)
+    peak_stage = int(getattr(env, "_shooting_peak_stage", stage))
     if min_stage >= SHOOTING_FINETUNE_MIN_STAGE:
         target_stage = max(target_stage, SHOOTING_FINETUNE_MIN_STAGE)
-    elif stage >= 15:
-        target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE_TWIST)
+    elif severe_collapse and stage > CURRICULUM_DEMOTE_FLOOR_STAGE_ACTIVE_AIM:
+        # 塌缩逃生：忽略 peak floor=16，允许退到 15
+        target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE_ACTIVE_AIM)
+    elif peak_stage >= CURRICULUM_DEMOTE_PEAK_STAGE_RECOIL_TWIST:
+        # 到过 18+ 后不再打回 15，避免连锁洗掉后座瞄准
+        target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE_RECOIL_TWIST)
+    elif stage >= CURRICULUM_HIGH_STAGE_DEMOTE_START:
+        # 一旦进入主动瞄准（15+），不再打回 14，避免 14↔15 横跳洗掉瞄准学习
+        target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE_ACTIVE_AIM)
     elif stage == 14:
         target_stage = max(target_stage, CURRICULUM_DEMOTE_FLOOR_STAGE14)
     elif stage >= CURRICULUM_DEMOTE_FLOOR_STAGE_RECOIL_HIGH:
@@ -186,6 +272,7 @@ def _apply_stage_aim_std(env: ManagerBasedRLEnv, cfg: ShootingCurriculumStageCfg
     _set_reward_param(env, "body_twist_planted", "yaw_std", cfg.twist_yaw_std_rad)
     _set_reward_param(env, "body_twist_motion_planted", "yaw_rate_std", cfg.twist_motion_yaw_rate_std_rad)
     _set_reward_param(env, "body_twist_motion_planted", "yaw_rate_cap", cfg.twist_motion_yaw_rate_cap_rad_s)
+    _set_reward_param(env, "body_twist_motion_planted", "base_vel_std", cfg.twist_motion_base_vel_std_ms)
 
 
 def _recoil_event_exists(env: ManagerBasedRLEnv) -> bool:
@@ -222,11 +309,12 @@ def _set_recoil_event_interval(env: ManagerBasedRLEnv, interval_s: tuple[float, 
 
 
 def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
-    """应用指定课程阶段（1 … NUM_STAGES）。"""
-    stage = int(max(1, min(stage, SHOOTING_CURRICULUM_NUM_STAGES)))
-    cfg = _get_stage_cfg(stage)
+    """应用指定课程阶段。瞄准项目用独立课程表，其它项目为 1 … NUM_STAGES。"""
+    stage = int(max(1, min(stage, len(_curriculum_stages(env)))))
+    cfg = _get_stage_cfg(stage, env)
 
     env.shooting_curriculum_stage = stage
+    env._shooting_peak_stage = max(int(getattr(env, "_shooting_peak_stage", stage)), stage)
     env.shooting_recoil_force_range = cfg.recoil_force_range
     env.shooting_robot_yaw_range = cfg.robot_yaw_range
     env.shooting_target_azimuth_range = cfg.target_azimuth_range
@@ -235,6 +323,9 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
     env.shooting_preshape_hip_twist = (az_hi - az_lo) > 1e-6 and not env.shooting_co_rotate_root_yaw
     low, high = cfg.recoil_force_range
     env.shooting_recoil_enabled = high > 0.0 or low > 0.0
+    env.shooting_pose_bin = cfg.pose_bin
+    env.shooting_probe_force_range = cfg.stability_probe_force_range
+    env.shooting_probe_enabled = cfg.stability_probe_force_range[1] > 0.0
 
     from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants import (
         SHOOTING_BASE_STABILITY_REWARDS,
@@ -249,6 +340,19 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
 
     for term_name, weight in cfg.reward_weights.items():
         _set_reward_weight(env, term_name, weight)
+
+    # 扭身瞄准阶段（14+）：解除零速偏航压制，避免"冻住不动"成为最优
+    # 阶段 14–15：stand_still=0（扭胯学 yaw 时关节偏离默认很大）；16+ 再轻微抑制
+    use_main_curriculum = not (
+        getattr(getattr(env, "cfg", None), "shooting_use_aim_curriculum", False)
+        or getattr(getattr(env, "cfg", None), "shooting_use_shoot_curriculum", False)
+    )
+    if use_main_curriculum and stage >= SHOOTING_TWIST_START_STAGE:
+        _set_reward_weight(env, "track_ang_vel_z_exp", 0.0)
+        if stage >= SHOOTING_TWIST_STAND_STILL_START_STAGE:
+            _set_reward_weight(env, "stand_still", SHOOTING_TWIST_STAND_STILL_WEIGHT)
+        else:
+            _set_reward_weight(env, "stand_still", 0.0)
 
     _apply_stage_aim_std(env, cfg)
     _set_recoil_event_interval(env, cfg.recoil_interval_s)
@@ -267,6 +371,9 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
             recoil_desc = (
                 f"{cfg.recoil_force_range[0]:.0f}~{cfg.recoil_force_range[1]:.0f} N（固定 -X 方向）"
             )
+        if env.shooting_probe_enabled:
+            probe_lo, probe_hi = cfg.stability_probe_force_range
+            recoil_desc += f" | 水平扰动 {probe_lo:.0f}~{probe_hi:.0f} N/0.2s"
         az_lo, az_hi = cfg.target_azimuth_range
         az_desc = ""
         if az_lo != 0.0 or az_hi != 0.0:
@@ -282,7 +389,7 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
             ),
         )
         print(
-            f"[ShootingCurriculum] >>> 阶段 {stage}/{SHOOTING_CURRICULUM_NUM_STAGES} "
+            f"[ShootingCurriculum] >>> 阶段 {stage}/{len(_curriculum_stages(env))} "
             f"({cfg.name}) | 后座力: {recoil_desc}{az_desc}{co_desc} "
             f"| aim_std={cfg.aim_lateral_miss_std_m:.2f}m <<<",
             flush=True,
@@ -297,7 +404,7 @@ def apply_shooting_curriculum_stage(env: ManagerBasedRLEnv, stage: int) -> None:
 
 
 def _maybe_demote_curriculum(env: ManagerBasedRLEnv, reset_ids: torch.Tensor, stage: int) -> int:
-    """episode 变短时先退一级；严重塌陷时退回阶段 1。"""
+    """健康变差时退一级；用短 episode 比例 + EMA，避免少数摔倒主导 reset 批造成假 demote。"""
     if stage <= 1:
         env._demote_stable_checks = 0
         return stage
@@ -305,32 +412,48 @@ def _maybe_demote_curriculum(env: ManagerBasedRLEnv, reset_ids: torch.Tensor, st
     if _demote_budget_remaining(env) <= 0:
         return stage
 
-    mean_ep_len = torch.mean(env.episode_length_buf[reset_ids].float()).item()
-    if stage >= CURRICULUM_HIGH_STAGE_DEMOTE_START or stage >= CURRICULUM_RECOIL_DEMOTE_START:
-        demote_threshold = CURRICULUM_HIGH_STAGE_DEMOTE_MEAN_EP_LEN
+    demote_threshold = _demote_threshold_for_stage(stage)
+    batch_mean, short_frac, ep_len_ema = _update_demote_health_stats(env, reset_ids, demote_threshold)
+    severe_collapse = _is_severe_collapse(ep_len_ema, short_frac)
+
+    # 普通 demote 遵守冷却；主课程的严重塌缩可逃生（绕过冷却与峰值 floor）。
+    # 射击课程没有阶段地板，塌缩若绕过冷却，会从 16 N 一档一档退到 2 N。
+    use_shoot = bool(getattr(getattr(env, "cfg", None), "shooting_use_shoot_curriculum", False))
+    if _demote_cooldown_active(env) and (use_shoot or not severe_collapse):
+        return stage
+
+    if severe_collapse:
+        is_bad_batch = True
+        checks_required = CURRICULUM_COLLAPSE_ESCAPE_STABLE_CHECKS
     else:
-        demote_threshold = CURRICULUM_DEMOTE_MEAN_EP_LEN
-    if mean_ep_len >= demote_threshold:
+        # 坏批次：短 episode 占比过高，且平滑后的 ep_len 也低于门槛
+        is_bad_batch = short_frac >= CURRICULUM_DEMOTE_SHORT_EP_FRACTION and ep_len_ema < demote_threshold
+        checks_required = _demote_stable_checks_required(stage)
+
+    if not is_bad_batch:
         env._demote_stable_checks = 0
         return stage
 
     env._demote_stable_checks = getattr(env, "_demote_stable_checks", 0) + 1
-    checks_required = _demote_stable_checks_required(stage)
     if env._demote_stable_checks < checks_required:
         return stage
 
-    target_stage = _demote_target_stage(env, stage, mean_ep_len)
+    target_stage = _demote_target_stage(env, stage, batch_mean, severe_collapse=severe_collapse)
     if target_stage >= stage:
         env._demote_stable_checks = 0
         return stage
 
+    peak_stage = int(getattr(env, "_shooting_peak_stage", stage))
+    kind = "塌缩逃生" if severe_collapse else "健康回退"
     print(
-        f"[ShootingCurriculum] !!! 健康回退: mean_ep_len={mean_ep_len:.0f} < {demote_threshold:.0f} "
-        f"(checks {env._demote_stable_checks}/{checks_required}) "
+        f"[ShootingCurriculum] !!! {kind}: short_frac={short_frac:.2f} "
+        f"ema_ep_len={ep_len_ema:.0f} batch_mean={batch_mean:.0f} < {demote_threshold:.0f} "
+        f"(checks {env._demote_stable_checks}/{checks_required}, peak={peak_stage}) "
         f"→ 阶段 {stage} 回退到 {target_stage}",
         flush=True,
     )
     _record_demote_this_iter(env)
+    _arm_demote_cooldown(env)
     apply_shooting_curriculum_stage(env, target_stage)
     return target_stage
 
@@ -363,7 +486,7 @@ def shooting_progressive_curriculum(
     if stage >= max_stage:
         return float(stage)
 
-    cfg = _get_stage_cfg(stage)
+    cfg = _get_stage_cfg(stage, env)
     steps_in_stage = env.common_step_counter - getattr(env, "shooting_stage_enter_step", 0)
     if steps_in_stage < cfg.min_steps_in_stage:
         env._stage_stable_checks = 0

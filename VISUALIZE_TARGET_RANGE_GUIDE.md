@@ -51,8 +51,9 @@ python scripts/tools/visualize_target_range.py --robot=unitree_go2 --num_steps=5
 - [ ] **平坦地面** - 环境应该显示一个平坦的训练场地，没有任何地形变化
 - [ ] **机器人位置** - Deeprobotics Q20A 应该位于场景中心（0, 0）
 - [ ] **目标物体** - 应该在机器人前方看到一个**红色**的竖直目标板
-- [ ] **目标规格** - 目标应该是一个细长的板（0.5m宽 x 0.02m厚 x 0.5m高）
-- [ ] **目标高度** - 目标板的中心应该位于离地1.3m的高度（约机器人肩膀高度）
+- [ ] **目标规格** - 国标半身靶：**500 mm 宽 × 1000 mm 高 × 10 mm 厚**（Isaac Cuboid `(0.01, 0.5, 1.0)` m）
+- [ ] **目标高度** - 靶心距地 **1.4 m**
+- [ ] **目标距离** - 训练/play 正式场景为 **100 m**（本可视化脚本若仍用 50 m / 旧尺寸，以 `shooting_stability/constants.py` 为准）
 - [ ] **模拟运行** - 终端应该显示模拟步数的进度（0/500, 100/500 等）
 - [ ] **脚本完成** - 显示 "[INFO] Visualization completed!" 后，窗口保持打开
 
@@ -117,16 +118,17 @@ ManagerBasedRLEnv creation failed...
 
 ## 下一步
 
-一旦确认场景合理，你可以：
+正式训练与演示请用射击任务，而不是本可视化脚本里的旧靶尺寸：
 
-1. **训练射击稳定性**: 添加指示后座力的奖励函数
-2. **添加传感器**: 在目标上添加接触传感器以检测命中
-3. **扩展到其他机器人**: 创建 `UnitreeGo2TargetRangeEnvCfg` 等子类
-4. **实现后座力**: 使用 `apply_external_force_torque` 事件注入干扰
+1. **Hold（靶正对）**: [shooting_hold/README.md](source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_hold/README.md)
+2. **Twist（靶不正对）**: [shooting_twist/README.md](source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_twist/README.md)
+3. **课程 / 奖励 / Play 注意**: [shooting_stability/README.md](source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/README.md)
+4. **周报**: [docs/weekly_summaries](docs/weekly_summaries/README.md)
 
 ## 相关文件
 
-- **基础配置**: [source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/velocity_env_cfg.py](source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/velocity_env_cfg.py)
-- **机器人特定配置**: [source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/quadruped/deeprobotics_q20a/target_range_env_cfg.py](source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/config/quadruped/deeprobotics_q20a/target_range_env_cfg.py)
-- **可视化脚本**: [scripts/tools/visualize_target_range.py](scripts/tools/visualize_target_range.py)
+- **靶场常量（国标尺寸）**: [source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/constants.py](source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/constants.py)
+- **射击场景配置**: [source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/shooting_stability_env_cfg.py](source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/shooting_stability_env_cfg.py)
+- **可视化脚本（独立预览，尺寸可能仍落后于训练）**: [scripts/tools/visualize_target_range.py](scripts/tools/visualize_target_range.py)
+- **旧 velocity 靶场草稿**: [source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/velocity_env_cfg.py](source/robot_lab/robot_lab/tasks/manager_based/locomotion/velocity/velocity_env_cfg.py)
 

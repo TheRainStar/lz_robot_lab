@@ -1,33 +1,35 @@
-# Motion files
+# 动作文件
 
-The motion files are in NumPy-file format that contains data from the skeleton DOFs and bodies that perform the motion.
+G1 AMP 参考动作的 `.npz` 格式说明。四足运动控制 / 射击任务请看仓库根目录 [README](../../../../../../../README.md) 与 [射击文档](../../../../../../../source/robot_lab/robot_lab/tasks/manager_based/locomotion/shooting_stability/README.md)。
 
-The data (accessed by key) is described in the following table, where:
+动作文件为 NumPy `.npz`，保存骨骼自由度与各刚体在该动作中的数据。
 
-* `N` is the number of motion frames recorded
-* `D` is the number of skeleton DOFs
-* `B` is the number of skeleton bodies
+下表按 key 访问，其中：
 
-| Key | Dtype | Shape | Description |
+* `N`：录制的动作帧数
+* `D`：骨骼自由度数量
+* `B`：骨骼刚体数量
+
+| Key | 类型 | 形状 | 说明 |
 | --- | ---- | ----- | ----------- |
-| `fps` | int64 | () | FPS at which motion was sampled |
-| `dof_names` | unicode string | (D,) | Skeleton DOF names |
-| `body_names` | unicode string | (B,) | Skeleton body names |
-| `dof_positions` | float32 | (N, D) | Skeleton DOF positions |
-| `dof_velocities` | float32 | (N, D) | Skeleton DOF velocities |
-| `body_positions` | float32 | (N, B, 3) | Skeleton body positions |
-| `body_rotations` | float32 | (N, B, 4) | Skeleton body rotations (as `wxyz` quaternion) |
-| `body_linear_velocities` | float32 | (N, B, 3) | Skeleton body linear velocities |
-| `body_angular_velocities` | float32 | (N, B, 3) | Skeleton body angular velocities |
+| `fps` | int64 | () | 采样帧率 |
+| `dof_names` | unicode string | (D,) | 自由度名称 |
+| `body_names` | unicode string | (B,) | 刚体名称 |
+| `dof_positions` | float32 | (N, D) | 关节位置 |
+| `dof_velocities` | float32 | (N, D) | 关节速度 |
+| `body_positions` | float32 | (N, B, 3) | 刚体位置 |
+| `body_rotations` | float32 | (N, B, 4) | 刚体姿态（`wxyz` 四元数） |
+| `body_linear_velocities` | float32 | (N, B, 3) | 刚体线速度 |
+| `body_angular_velocities` | float32 | (N, B, 3) | 刚体角速度 |
 
-## Motion visualization
+## 动作可视化
 
-The `motion_viewer.py` file allows to visualize the skeleton motion recorded in a motion file.
+`motion_viewer.py` 用于查看 `.npz` 中记录的骨骼动作。
 
-Open an terminal in the `motions` folder and run the following command.
+在 `motions` 目录打开终端后运行：
 
 ```bash
 python motion_viewer.py --file MOTION_FILE_NAME.npz
 ```
 
-See `python motion_viewer.py --help` for available arguments.
+可用参数见 `python motion_viewer.py --help`。

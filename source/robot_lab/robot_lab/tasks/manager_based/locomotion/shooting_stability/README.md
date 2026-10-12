@@ -1,11 +1,78 @@
 # 射击稳定性训练（Shooting Stability）
 
+完整 30 阶段课程与共享场景/奖励。子项目：
+
+| 文档 | 内容 |
+|------|------|
+| [Hold（靶正对，1–13）](../shooting_hold/README.md) | 共转、无需扭身，后座 0→22 N |
+| [Twist（靶不正对，14–30）](../shooting_twist/README.md) | 足端锚定扭身，后座 0→40 N |
+| [瞄准 Aim（1–7）](../shooting_aim/README.md) | 无后座，由宽到严对准 |
+| [射击 Shoot（1–16）](../shooting_shoot/README.md) | 先 easy 姿态后座 2→22 N，再 hard 姿态从 2 N 重加 |
+| [每周总结](../../../../../../../docs/weekly_summaries/README.md) | 周报目录 |
+
+## 三个训练形态（与 locomotion/velocity 平级）
+
+同一套场景/奖励/课程逻辑，按课程阶段区间拆成三种可独立训练的形态：
+
+| 形态 | 任务包 | Gym 任务 ID | 课程阶段 | 说明 |
+|------|--------|-------------|:--------:|------|
+| **full**（完整 30 阶段） | `shooting_stability` | `RobotLab-Isaac-ShootingStability-Deeprobotics-Q25-v0` | 1–30 | 靶正对 → 扭身瞄准，一条龙 |
+| **hold**（靶正对） | `shooting_hold` | `RobotLab-Isaac-ShootingHold-Deeprobotics-Q25-v0` | 1–13 | 机身正对/共转，**无需扭身**，后座力 0→22 N |
+| **twist**（靶不正对） | `shooting_twist` | `RobotLab-Isaac-ShootingTwist-Deeprobotics-Q25-v0` | 14–30 | 足端不动、**扭身瞄准**，后座力 0→40 N |
+| **aim**（瞄准） | `shooting_aim` | `RobotLab-Isaac-ShootingAim-Deeprobotics-Q25-v0` | 1–7 | 独立无后座课程。部署时先用这份策略对准 |
+| **shoot**（射击） | `shooting_shoot` | `RobotLab-Isaac-ShootingShoot-Deeprobotics-Q25-v0` | 1–16 | 初始姿态来自瞄准库。easy 后座 2→22 N，再 hard 后座 2→22 N |
+
+**迁移关系**：`velocity → hold`（学站稳抗后座）与 `velocity → twist`（学扭身瞄准）**各自独立从 velocity 直训**（方案 A，twist 不继承 hold 的"冻住"先验）。
+
+**训练命令**（均支持 `--pretrain_from_velocity` 从 velocity 迁移）：
+
+```bash
+# 项目1 靶正对（从 velocity 直训）
+python scripts/reinforcement_learning/rsl_rl/train_shooting_stability.py \
+  --headless --robot q25 --num_envs 4096 --project hold \
+  --pretrain_from_velocity \
+  --velocity_load_run 2026-07-02_03-36-39 --velocity_checkpoint model_9999.pt
+
+# 项目2 靶不正对（从 velocity 直训，方案 A）
+python scripts/reinforcement_learning/rsl_rl/train_shooting_stability.py \
+  --headless --robot q25 --num_envs 4096 --project twist \
+  --pretrain_from_velocity \
+  --velocity_load_run 2026-07-02_03-36-39 --velocity_checkpoint model_9999.pt
+```
+
+续训用 `--resume --load_run <目录> --checkpoint model_<N>.pt --project <hold|twist>`（不再加 `--pretrain_from_velocity`）。
+
+### 最简命令（从零训练，不带 velocity 迁移）
+
+两个子项目是标准 Gym 任务，可直接用通用 `train.py`；课程会自动从各自起始阶段开始（hold=阶段 1，twist=阶段 14）。
+
+```bash
+# 项目1 靶正对
+python scripts/reinforcement_learning/rsl_rl/train.py --task=RobotLab-Isaac-ShootingHold-Deeprobotics-Q25-v0 --headless
+
+# 项目2 靶不正对
+python scripts/reinforcement_learning/rsl_rl/train.py --task=RobotLab-Isaac-ShootingTwist-Deeprobotics-Q25-v0 --headless
+```
+
+或用便捷脚本（默认 **4096** 并行环境；额外参数直接透传，覆盖示例 `--num_envs 2048`，argparse 取最后一个值）：
+
+```bash
+bash scripts/reinforcement_learning/rsl_rl/train_shooting_hold.sh
+bash scripts/reinforcement_learning/rsl_rl/train_shooting_twist.sh
+
+# 覆盖默认并行数
+bash scripts/reinforcement_learning/rsl_rl/train_shooting_twist.sh --num_envs 2048
+```
+
+---
+
 ## 任务目标
 
-四足**足端贴地**，周期性**后座力**下，枪口在 **100 m** 处横向脱靶 **< 0.25 m**（穿过 **500 mm×1000 mm** 靶板）。
+四足**足端贴地**，周期性**后座力**下，枪口在 **100 m** 处横向脱靶 **< 0.25 m**（穿过国标半身靶 **500×1000×10 mm**）。
 
+- 靶板：宽 **500 mm** × 高 **1000 mm** × 厚 **10 mm**，靶心距地 **1.4 m**
 - 靶距：约 **100 m**（训练时可 95–105 m 随机）
-- 靶方位：主训练 **±2.5°**；阶段 14–15 入门 **±1°**
+- 靶方位：主训练 **±2.5°**；扭身入门 **±0.3°**（阶段 14/15）→ **±1°**（阶段 16）→ **±2.5°**（阶段 17+）
 - 命中判定：`lateral_miss_m < 0.25 m` 或 `on_target_hit = 1`
 - 后座力：固定每 **80 ms** 一次；幅值为正数 N，方向固定为枪口 **-X**
 - 连发保持窗：**160 ms**（`recoil_aim_retention` / `recoil_posture_stability` 在连射期有效）
@@ -62,14 +129,30 @@ Episode_Reward/aim_alignment_exp > weight × ratio
 
 **回退**：
 
-- `mean_ep_len` 低于阈值连续多次 → 退一级
-- 阶段 **2+** 最低不低于 **2**（不打回阶段 1，避免奖励突变）
-- 阶段 4+ 最低 **2**；8+ 最低 **8**；14 最低 **13**；15+ 最低 **14**
-- 严重塌陷（`ep_len < 200`）时不低于上述 floor
+- **健康度量**：本批 reset 中 `ep_len < 阈值` 的比例 ≥ **30%**，且 ep_len EMA 也低于阈值，才计一次坏批次（避免少数摔倒主导 `reset_ids` 造成假 demote）
+- 连续多次坏批次 → 退一级；阶段 **15+** 需连续 **8** 次
+- demote 后冷却 **40k** env steps，防止连续 iter 连锁 `18→17→16→15`
+- 阶段 **2+** 最低不低于 **2**；8+ 最低 **8**；14 最低 **13**；**15+ 最低 15**
+- 历史最高阶段 **≥18** 时，回退最低不低于 **16**
+- **塌缩逃生**：`ep_len_EMA < 200` 且短 episode 比例 ≥ **80%** 时，绕过峰值 floor/冷却，允许退回 **15** 学站稳
+
+**晋级停留（稳健档，对齐 7 月可冲到 stage 26 的配置）**：
+
+- 阶段 16：`min_steps` **48k**（≈2000 iter）；17：**60k**（≈2500 iter）；18–20：**60k**；更高后座 **72k–80k**
+- 阶段 **16+** 晋级需连续 **12** 次达标
+- **勿再对全课程砍半停留**：`2026-08-12` 加速档在 15↔16 空转约 12h，墙钟更慢
+
+**扭身阶段抗冻结（14–30）**：
+
+- `track_ang_vel_z_exp = 0`（不再奖励「偏航速度=0」）
+- 阶段 **14–15**：`stand_still = 0`（扭胯学 yaw 对准时关节偏离默认很大，过早惩罚会压死扭身）
+- 阶段 **16–30**：`stand_still = -0.5`（后座/硬 aim 段再轻微抑制抖动）
+- 阶段 14–15 主方向信号是 **`body_twist_planted`（本地 yaw）**，不用硬 100 m `body_twist_aim` 做晋级
+- `aim_std`：14–15 ≈2 m → 16 ≈1.5 m → 17 ≈1.0 m → 18≈0.65 m → 22 N 及更高 ≈0.25 m
 
 ---
 
-## 26 阶段课程：学习目标与奖励
+## 30 阶段课程：学习目标与奖励
 
 > 下列权重为**阶段覆盖项**（不含基线正则）。基线始终包含 `joint_torques_l2`、`contact_forces`、`track_lin_vel_xy_exp` 等，见 `constants.SHOOTING_BASE_STABILITY_REWARDS`。
 
@@ -110,36 +193,40 @@ Episode_Reward/aim_alignment_exp > weight × ratio
 
 | 阶段 | 名称 | 学习目标 | 后座 | 靶方位 | 共转 | 晋级指标 | 核心奖励权重 |
 |:----:|------|----------|:----:|:------:|:----:|----------|-------------|
-| **14** | `planted_body_twist` | **只练足端锚定扭身**，不要求对准靶 | 0 | ±1° | 否 | `body_twist_motion` > **22%** | twist_motion **44**, feet **38**, slide **-12**, drift **-20** |
-| **15** | `active_aim_easy` | ±1° 主动扭身瞄准，无后座 | 0 | ±1° | 否 | `body_twist_aim` > **22%** | twist_aim **24**, twist **14**, aim **16**, feet **38** |
-| **16** | `active_aim_micro_recoil_2n` | 主动瞄准 + 2 N 后座 | 2 | ±2.5° | 否 | aim > **30%** | aim **18**, twist_aim **20**, recoil 全套 |
-| **17** | `active_aim_micro_recoil_4n` | 主动瞄准 + 4 N 后座 | 4 | ±2.5° | 否 | aim > **29%** | aim **17.5**, twist_aim **21**, recoil 全套 |
+| **14** | `planted_body_twist` | 足端锚定扭身 + **本地 yaw 朝靶**（解除零速偏航压制） | 0 | **±0.3°** | 否 | `twist_motion` > **18%** 且 `twist_planted` > **18%** | motion **28**, twist_yaw **20**, aim(弱) **4**, feet **38**, `stand_still`=**0** |
+| **15** | `active_aim_easy` | ±0.3° **yaw 扭身瞄准**入门，无后座（硬 100 m aim 仅弱辅助） | 0 | **±0.3°** | 否 | `body_twist_planted` > **22%** | twist_yaw **24**, aim(弱) **8**, twist_aim **6**, feet **38**, `stand_still`=**0** |
+| **16** | `active_aim_micro_recoil_2n` | 主动瞄准 + 2 N 后座（方位角过渡 ±1°；开始吃硬 aim） | 2 | **±1°** | 否 | aim > **18%**（停留≈2k iter） | aim **16** (std≈1.5 m), twist_yaw **14**, twist_aim **16**, `stand_still`=**-0.5** |
+| **17** | `active_aim_micro_recoil_4n` | 主动瞄准 + 4 N 后座 | 4 | ±2.5° | 否 | aim > **18%**（停留≈2.5k iter） | aim **17.5** (std≈1.0 m), twist_aim **18**, recoil 全套 |
 
 ---
 
-### 阶段 18–26：主动瞄准 + 递增强后座（6 N → 22 N）
+### 阶段 18–30：主动瞄准 + 递增强后座（5 N → 40 N）
 
-reset **不共转**，靶 **±2.5°**，须关节扭身对准。
+reset **不共转**，靶 **±2.5°**，须关节扭身对准。阶段 18–26 仍为 **5→22 N**（与已训 ckpt 阶段号兼容）；**22 N 之后**改为大台阶 **26→30→34→40**，缩短墙钟。
 
-| 阶段 | 后座 (N) | 学习目标 | 晋级 | aim 权重 | 特点 |
-|:----:|:--------:|----------|------|:--------:|------|
-| 18 | 6 | 主动瞄准 + 6 N | aim > **29.6%** | 17.4 | twist_aim 20+ |
-| 19 | 8 | 8 N | aim > **29.2%** | 16.8 | |
-| 20 | 10 | 10 N | aim > **28.8%** | 16.2 | |
-| 21 | 12 | 12 N | aim > **28.4%** | 15.6 | |
-| 22 | 14 | 14 N | aim > **28%** | 15.0 | |
-| 23 | 16 | 16 N | aim > **27.6%** | 14.4 | |
-| 24 | 18 | 18 N | aim > **27.2%** | 13.8 | |
-| 25 | 20 | 20 N | aim > **26.8%** | 13.2 | |
-| **26** | **22** | **封顶**：主动瞄准 + 满后座 | **不晋级** | 12.6 | `recoil_aim_retention` 晋级项关闭 |
+| 阶段 | 后座 (N) | 学习目标 | 晋级 | aim_std | 最短停留 | 特点 |
+|:----:|:--------:|----------|------|:-------:|:--------:|------|
+| 18 | 5 | 主动瞄准 + 5 N | aim > **~17.7%** | ~0.68 m | ~2.5k iter | 缓和进入后座 |
+| 19 | 8 | 8 N | aim > **~17.2%** | ~0.60 m | ~2.5k iter | |
+| 20 | 10 | 10 N | aim > **~16.8%** | ~0.55 m | ~2.5k iter | |
+| 21 | 12 | 12 N | aim > **~16.4%** | ~0.50 m | ~3k iter | |
+| 22 | 14 | 14 N | aim > **~16.0%** | ~0.45 m | ~3k iter | |
+| 23 | 16 | 16 N | aim > **~15.6%** | ~0.40 m | ~3k iter | |
+| 24 | 18 | 18 N | aim > **~15.2%** | ~0.35 m | ~3.3k iter | |
+| 25 | 20 | 20 N | aim > **~14.8%** | ~0.30 m | ~3.3k iter | |
+| 26 | 22 | 22 N | aim > **~16%** | ~0.25 m | ~3.3k iter | 可晋级 |
+| 27 | 26 | 26 N（+4 N 台阶） | aim > **~16%** | ~0.25 m | ~3.3k iter | |
+| 28 | 30 | 30 N | aim > **~16%** | ~0.25 m | ~3.3k iter | |
+| 29 | 34 | 34 N | aim > **~16%** | ~0.25 m | ~3.3k iter | |
+| **30** | **40** | **封顶**：主动瞄准 + 满后座 | **不晋级** | ~0.25 m | — | `recoil_aim_retention` 晋级项关闭 |
 
-各阶段均含 `recoil_aim_retention`、`recoil_posture_stability`、`muzzle_stability_at_shooting`，权重随后座递增。
+各阶段均含 `recoil_aim_retention`、`recoil_posture_stability`、`muzzle_stability_at_shooting`，权重随后座递增（>22 N 继续加强抗后座项）。
 
 ---
 
 ## 训练命令
 
-### 主训练（阶段 1–26）
+### 主训练（阶段 1–30）
 
 ```bash
 python scripts/reinforcement_learning/rsl_rl/train.py \
@@ -157,7 +244,27 @@ python scripts/reinforcement_learning/rsl_rl/train.py \
   --checkpoint model_2900.pt
 ```
 
-### 阶段 14+ 微调（可选）
+### Velocity 预训练 → 阶段 14+（足端锚定扭身 / 瞄准射击）
+
+在 locomotion velocity 权重基础上，跳过阶段 1–13，从 **阶段 14**（`planted_body_twist`）起训练至 26：
+
+```bash
+python scripts/reinforcement_learning/rsl_rl/train_shooting_stability.py \
+  --headless --robot q25 --num_envs 4096 \
+  --pretrain_from_velocity \
+  --velocity_load_run 2026-07-02_03-36-39 \
+  --velocity_checkpoint model_9999.pt \
+  --pretrain_start_stage 14 \
+  --run_name from_velocity_stage14
+```
+
+- 阶段 **14**：足端贴地扭身 + 本地 yaw 朝靶（双门槛晋级）
+- 阶段 **15**：yaw 扭身瞄准入门（硬 100 m aim 仅弱辅助）
+- 阶段 **15–26**：主动扭身瞄准 + 递增强后座
+
+若只需阶段 **15+**（已有阶段 14 checkpoint 或跳过扭身预热），用 `--finetune_active_aim`。
+
+### 阶段 15+ 微调（从已有 shooting checkpoint 续训）
 
 ```bash
 python scripts/reinforcement_learning/rsl_rl/train_shooting_stability.py \
@@ -173,6 +280,30 @@ tensorboard --logdir=logs
 
 ## Play 验证
 
+射击 play 与训练对齐的要点：
+
+| 项 | 默认 | 说明 |
+|----|------|------|
+| 地面 | PhysX **无限平面** | 不要改成网格平地，大三角面片会让足端打颤、整机乱晃 |
+| 靶板 | 500×1000×10 mm，心高 1.4 m，距 100 m | 国标半身靶；play 不再放大靶板 |
+| 绿射线 | 100 m | 从枪口接到靶 |
+| 并行台数 | **16**（未写 `--num_envs`） | GUI 稳定区间 16/32；64 台易 `GetPrimAtPath` / 卡顿 |
+| timeout | 关闭 | 否则约 30 s 整屏闪一次、靶位重抽 |
+| `clip_actions` | **1.0** | 与训练一致，不裁会把关节打飞 |
+| 相机 | 静态侧后/高机位 | 默认不 follow；后座时 follow 会像画面在闪 |
+| Hold 默认阶段 | **13** | Twist / full 默认最高阶段 **30** |
+
+Hold 多机演示：
+
+```bash
+python scripts/reinforcement_learning/rsl_rl/play.py \
+  --task RobotLab-Isaac-ShootingHold-Deeprobotics-Q25-v0 \
+  --checkpoint logs/rsl_rl/deeprobotics_q25_shooting_hold/<run>/model_<N>.pt \
+  --play_curriculum_stage 13 --play_straight_ahead --play_log_aim_stats
+```
+
+Full 任务（默认阶段 30）：
+
 ```bash
 python scripts/reinforcement_learning/rsl_rl/play.py \
   --task RobotLab-Isaac-ShootingStability-Deeprobotics-Q25-v0 \
@@ -180,8 +311,37 @@ python scripts/reinforcement_learning/rsl_rl/play.py \
   --play_log_aim_stats
 ```
 
-默认阶段 **26**。共转无后座演示：
+共转无后座（阶段 2）：
 
 ```bash
 --play_curriculum_stage 2 --play_co_rotate --play_no_recoil --play_straight_ahead
 ```
+
+`--play_log_aim_stats` 健康参考：`lateral_miss` 约 0.3–0.6 m，`muzzle_yaw_err` ≪ 1°。刚 reset 很好、随后 miss 到十几米，先查地面是否被改成网格、再查策略。
+
+单机近看加 `--num_envs 1`。多机不要默认 64。Nucleus 地面 USD 偶发加载失败时重试即可，不要为此换网格地形。
+
+### 与 rl_sar（MuJoCo）联合调试
+
+导出与 `rl_sar` 同字段的遥测 CSV（姿态 / 射线落点 / 关节力矩），便于和 MuJoCo `policy/q25/shooting_telemetry.csv` 对比：
+
+```bash
+python scripts/reinforcement_learning/rsl_rl/play.py \
+  --task RobotLab-Isaac-ShootingStability-Deeprobotics-Q25-v0 \
+  --num_envs 1 --play_straight_ahead --play_no_co_rotate \
+  --play_telemetry_csv /tmp/isaac_shooting_telemetry.csv \
+  --play_telemetry_interval 0.5 \
+  --play_telemetry_max_time 20
+```
+
+在 `rl_sar` 侧：
+
+```bash
+python3 scripts/shooting_sync_config.py --check   # 或 --apply
+python3 scripts/shooting_compare_telemetry.py \
+  --isaac /tmp/isaac_shooting_telemetry.csv \
+  --mujoco policy/q25/shooting_telemetry.csv \
+  --out /tmp/shooting_compare
+```
+
+详见 `rl_sar/docs/shooting_stability_CN.md` 的「与 robot_lab 联合调试」。

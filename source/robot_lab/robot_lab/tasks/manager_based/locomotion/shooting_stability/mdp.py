@@ -34,6 +34,7 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     RECOIL_INTERVAL_S,
     RESET_STAND_HEIGHT_Q25,
     TARGET_AZIMUTH_RANGE_RAD,
+    TARGET_BOARD_SIZE_M,
     TARGET_DISTANCE_RANGE_M,
     TARGET_HEIGHT_M,
     TARGET_HIT_RADIUS_M,
@@ -275,12 +276,23 @@ def reset_shooting_ready_state(
     root_positions = root_states[:, 0:3] + env.scene.env_origins[env_ids]
     root_positions[:, 2] = stand_height
 
+    pose_joint_pos = None
+    pose_last_action = None
+    pose_bin = getattr(env, "shooting_pose_bin", "") or ""
+    pose_bank = getattr(env, "shooting_pose_bank", None)
+    if pose_bank is not None and pose_bin:
+        pose_joint_pos, pose_height, pose_last_action = pose_bank.sample(pose_bin, len(env_ids), env.device)
+        root_positions[:, 2] = pose_height
+
     robot.write_root_pose_to_sim(torch.cat([root_positions, root_orientations], dim=-1), env_ids=env_ids)
     robot.write_root_velocity_to_sim(torch.zeros((len(env_ids), 6), device=env.device), env_ids=env_ids)
 
-    joint_pos = robot.data.default_joint_pos[env_ids].clone()
-    if getattr(env, "shooting_preshape_hip_twist", False) and torch.any(relative_target_azimuths.abs() > 1e-6):
-        joint_pos = _apply_hip_differential_twist(robot, env_ids, relative_target_azimuths)
+    if pose_joint_pos is not None:
+        joint_pos = pose_joint_pos
+    else:
+        joint_pos = robot.data.default_joint_pos[env_ids].clone()
+        if getattr(env, "shooting_preshape_hip_twist", False) and torch.any(relative_target_azimuths.abs() > 1e-6):
+            joint_pos = _apply_hip_differential_twist(robot, env_ids, relative_target_azimuths)
     if not hasattr(env, "shooting_aim_default_joint_pos"):
         env.shooting_aim_default_joint_pos = robot.data.default_joint_pos.clone()
     env.shooting_aim_default_joint_pos[env_ids] = joint_pos
@@ -290,17 +302,18 @@ def reset_shooting_ready_state(
         env_ids=env_ids,
     )
 
-    # 靶心世界方位与距离。共转阶段 target_world_yaws == body_yaws，阶段 7+ 保留相对偏角。
+    # 靶心：水平距机器人 target_distances，高度为距地面 target_height（国标半身靶 1.4 m）。
     aim_angles = target_world_yaws
     forward = torch.stack(
         [
             torch.cos(aim_angles) * target_distances,
             torch.sin(aim_angles) * target_distances,
-            torch.full_like(aim_angles, target_height),
+            torch.zeros_like(aim_angles),
         ],
         dim=-1,
     )
     target_positions = root_positions + forward
+    target_positions[:, 2] = target_height
     target_states = target.data.default_root_state[env_ids].clone()
     target.write_root_pose_to_sim(
         torch.cat([target_positions, target_states[:, 3:7]], dim=-1),
@@ -318,6 +331,15 @@ def reset_shooting_ready_state(
         env.shooting_hold_yaw_buf = torch.zeros(env.num_envs, device=env.device)
     _, _, reset_yaw = math_utils.euler_xyz_from_quat(root_orientations)
     env.shooting_hold_yaw_buf[env_ids] = reset_yaw
+
+    if pose_last_action is not None:
+        if not hasattr(env, "shooting_reset_last_action"):
+            env.shooting_reset_last_action = torch.zeros(
+                env.num_envs, pose_last_action.shape[-1], device=env.device
+            )
+            env.shooting_pending_last_action_mask = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env.shooting_reset_last_action[env_ids] = pose_last_action
+        env.shooting_pending_last_action_mask[env_ids] = True
 
     # 清除后座力保持窗口
     _ensure_recoil_aim_timer(env)
@@ -511,6 +533,54 @@ def muzzle_ray_hit(
     return _muzzle_ray_hit_mask(env, sensor_cfg.name).float()
 
 
+def _ballistic_board_gap_m(
+    env: ManagerBasedRLEnv,
+    target_cfg: SceneEntityCfg,
+    aim_body_name: str = "Load_sh_Link",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """枪口 +X 射线与靶板面的交点。命中时 gap=0；脱靶时 gap 是交点到靶板矩形的距离（米）。"""
+    origins, ray_dirs_n, _ = _aim_muzzle_pose(env, target_cfg, aim_body_name=aim_body_name)
+    target_asset = env.scene[target_cfg.name]
+    center = target_asset.data.root_pos_w
+    quat = target_asset.data.root_quat_w
+    half = origins.new_tensor(TARGET_BOARD_SIZE_M) * 0.5
+    local_axis = torch.zeros_like(ray_dirs_n)
+    local_axis[:, 0] = 1.0
+    normal = math_utils.quat_apply(quat, local_axis)
+    denom = torch.sum(ray_dirs_n * normal, dim=-1)
+    safe = denom.abs() > 1e-4
+    t = torch.sum((center - origins) * normal, dim=-1) / denom.clamp(min=-1e6, max=1e6)
+    forward = safe & (t > 0.05)
+    impact = origins + t.unsqueeze(-1) * ray_dirs_n
+    local = math_utils.quat_apply_inverse(quat, impact - center)
+    outside = (local.abs() - half).clamp(min=0.0)
+    gap = torch.linalg.norm(outside[:, 1:], dim=-1)
+    on_board = forward & (outside[:, 1] <= 1e-6) & (outside[:, 2] <= 1e-6)
+    gap = torch.where(on_board, torch.zeros_like(gap), torch.where(forward, gap, torch.full_like(gap, 5.0)))
+    return on_board, gap
+
+
+def ballistic_board_hit(
+    env: ManagerBasedRLEnv,
+    target_cfg: SceneEntityCfg,
+    aim_body_name: str = "Load_sh_Link",
+) -> torch.Tensor:
+    """模拟弹道的枪口射线打在靶板上为 1，否则为 0。"""
+    hit, _ = _ballistic_board_gap_m(env, target_cfg, aim_body_name=aim_body_name)
+    return hit.float()
+
+
+def ballistic_aim_exp(
+    env: ManagerBasedRLEnv,
+    target_cfg: SceneEntityCfg,
+    aim_body_name: str = "Load_sh_Link",
+    std: float = 0.75,
+) -> torch.Tensor:
+    """射线交点离靶板越近越高；打中靶板时为 1。std 用米，给脱靶时留回靶的梯度。"""
+    _, gap_m = _ballistic_board_gap_m(env, target_cfg, aim_body_name=aim_body_name)
+    return torch.exp(-gap_m / max(std, 1e-6))
+
+
 def on_target_hit(
     env: ManagerBasedRLEnv,
     target_cfg: SceneEntityCfg,
@@ -655,3 +725,51 @@ def apply_periodic_recoil_force(
     timer = _ensure_recoil_aim_timer(env)
     timer[env_ids] = torch.maximum(timer[env_ids], torch.tensor(retention_steps, device=env.device))
     env.shooting_flag[env_ids] = True
+
+
+def apply_stability_probe(
+    env: ManagerBasedRLEnv,
+    env_ids,
+    body_name: str = "base_link",
+):
+    """机身水平面内的小随机力，每 0.2 s 一次。只在瞄准课程里打开，用来排除站不稳的瞄准姿态。"""
+    if not getattr(env, "shooting_probe_enabled", False):
+        return
+    force_range = getattr(env, "shooting_probe_force_range", (0.0, 0.0))
+    force_low = min(abs(force_range[0]), abs(force_range[1]))
+    force_high = max(abs(force_range[0]), abs(force_range[1]))
+    if force_high <= 0.0:
+        return
+
+    robot: Articulation = env.scene["robot"]
+    if abs(force_high - force_low) <= 1e-6:
+        magnitude = torch.full((len(env_ids),), force_high, device=env.device)
+    else:
+        magnitude = torch.empty(len(env_ids), device=env.device).uniform_(force_low, force_high)
+    heading = torch.empty(len(env_ids), device=env.device).uniform_(0.0, 2.0 * torch.pi)
+    force = torch.zeros(len(env_ids), 1, 3, device=env.device)
+    force[:, 0, 0] = magnitude * torch.cos(heading)
+    force[:, 0, 1] = magnitude * torch.sin(heading)
+    torque = torch.zeros_like(force)
+    body_ids, _ = robot.find_bodies(body_name)
+    if len(body_ids) == 0:
+        body_ids = [0]
+    robot.set_external_force_and_torque(
+        forces=force,
+        torques=torque,
+        body_ids=body_ids,
+        env_ids=env_ids,
+    )
+
+
+def last_action(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """上一拍动作。射击复位会在动作管理器清零之后，把瞄准结束时的动作写回来。"""
+    mask = getattr(env, "shooting_pending_last_action_mask", None)
+    stored = getattr(env, "shooting_reset_last_action", None)
+    if mask is not None and stored is not None and bool(mask.any()):
+        env.action_manager._action[mask] = stored[mask]
+        env.action_manager._prev_action[mask] = stored[mask]
+        joint_term = env.action_manager.get_term("joint_pos")
+        joint_term._raw_actions[mask] = stored[mask]
+        mask[:] = False
+    return env.action_manager.action

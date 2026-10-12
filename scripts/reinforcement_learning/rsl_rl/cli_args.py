@@ -12,6 +12,8 @@ import argparse
 import random
 from typing import TYPE_CHECKING
 
+import torch
+
 if TYPE_CHECKING:
     from isaaclab_rl.rsl_rl import RslRlBaseRunnerCfg
 
@@ -92,3 +94,51 @@ def update_rsl_rl_cfg(agent_cfg: RslRlBaseRunnerCfg, args_cli: argparse.Namespac
         agent_cfg.neptune_project = args_cli.log_project_name
 
     return agent_cfg
+
+
+def ensure_positive_action_std(runner, min_std: float = 1e-3, max_std: float = 0.5) -> None:
+    """Keep scalar action-noise std inside [min_std, max_std].
+
+    RSL-RL stores std as a raw Parameter and scores the unclipped Gaussian, while
+    the env clips actions to ±1. Entropy then pushes std to several units. Sampling
+    from that wide Gaussian flips joint targets between the clip rails and the robot
+    falls. Clamping the parameter before the distribution is built stops that.
+    """
+    policy = getattr(getattr(runner, "alg", None), "policy", None)
+    if policy is None or not hasattr(policy, "std"):
+        return
+
+    def _clamp() -> None:
+        std = getattr(policy, "std", None)
+        if std is None:
+            return
+        with torch.no_grad():
+            std.clamp_(min=min_std, max=max_std)
+
+    _clamp()
+    if getattr(policy, "_positive_std_patched", False):
+        return
+
+    orig_update = policy._update_distribution
+
+    def update_with_clamped_std(*args, **kwargs):
+        _clamp()
+        return orig_update(*args, **kwargs)
+
+    policy._update_distribution = update_with_clamped_std
+    policy._positive_std_patched = True
+    print(
+        f"[INFO] Clamped policy action std to [{min_std:g}, {max_std:g}] before sampling.",
+        flush=True,
+    )
+
+
+def reset_action_std(runner, value: float = 0.2) -> None:
+    """Replace a loaded action-noise std. Aim checkpoints often arrive with std > 1."""
+    policy = getattr(getattr(runner, "alg", None), "policy", None)
+    std = getattr(policy, "std", None)
+    if std is None:
+        return
+    with torch.no_grad():
+        std.fill_(value)
+    print(f"[INFO] Reset policy action std to {value:g}.", flush=True)

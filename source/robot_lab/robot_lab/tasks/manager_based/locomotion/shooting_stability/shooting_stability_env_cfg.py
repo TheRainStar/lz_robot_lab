@@ -67,6 +67,7 @@ from robot_lab.tasks.manager_based.locomotion.shooting_stability.constants impor
     RESET_STAND_HEIGHT_Q20A,
     RESET_STAND_HEIGHT_Q25,
     RESET_YAW_RANGE,
+    TARGET_DISTANCE_M,
     TARGET_DISTANCE_RANGE_M,
     TARGET_HEIGHT_M,
 )
@@ -131,19 +132,24 @@ class TargetRangeSceneCfg(InteractiveSceneCfg):
                 disable_gravity=True,
                 kinematic_enabled=True,
             ),
-            collision_props=sim_utils.CollisionPropertiesCfg(),
+            # 10 mm 靶板不能用 PhysX 默认 contact_offset（~20 mm），否则多环境 clone 会在 USD GetPrimAtPath 处崩溃
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                collision_enabled=False,
+                contact_offset=0.001,
+                rest_offset=0.0005,
+            ),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(100.0, 0.0, 1.3)),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(TARGET_DISTANCE_M, 0.0, TARGET_HEIGHT_M)),
     )
 
     # 子弹轨迹可视化（保留）
     bullet_trajectory = AssetBaseCfg(
         prim_path="{ENV_REGEX_NS}/Robot/GUN_MUZZLE/BulletTrajectory",
         spawn=sim_utils.CuboidCfg(
-            size=(100.0, 0.05, 0.05),
+            size=(100.0, 0.015, 0.015),
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 1.0, 0.0), metallic=1.0, roughness=0.0),
             rigid_props=None,
-            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=False),
+            collision_props=None,
         ),
         init_state=AssetBaseCfg.InitialStateCfg(pos=(50.0, 0.0, 0.0)),
     )
@@ -668,18 +674,23 @@ class TargetRangeSceneQ25Cfg(InteractiveSceneCfg):
                 disable_gravity=True,
                 kinematic_enabled=True,
             ),
-            collision_props=sim_utils.CollisionPropertiesCfg(),
+            # 10 mm 靶板不能用 PhysX 默认 contact_offset（~20 mm），否则多环境 clone 会在 USD GetPrimAtPath 处崩溃
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                collision_enabled=False,
+                contact_offset=0.001,
+                rest_offset=0.0005,
+            ),
         ),
-        init_state=RigidObjectCfg.InitialStateCfg(pos=(100.0, 0.0, 1.3)),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(TARGET_DISTANCE_M, 0.0, TARGET_HEIGHT_M)),
     )
 
     bullet_trajectory = AssetBaseCfg(
         prim_path="{ENV_REGEX_NS}/Robot/Load_sh_Link/BulletTrajectory",
         spawn=sim_utils.CuboidCfg(
-            size=(100.0, 0.05, 0.05),
+            size=(100.0, 0.015, 0.015),
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.0, 1.0, 0.0), metallic=1.0, roughness=0.0),
             rigid_props=None,
-            collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=False),
+            collision_props=None,
         ),
         init_state=AssetBaseCfg.InitialStateCfg(
             pos=(
@@ -730,6 +741,14 @@ class Q25EventCfg(EventCfg):
         },
     )
 
+    # 瞄准课程的水平小扰动（0.2 s）。射击等项目里 shooting_probe_enabled 为假，函数直接返回。
+    trigger_stability_probe = EventTerm(
+        func=shooting_mdp.apply_stability_probe,
+        mode="interval",
+        interval_range_s=(0.2, 0.2),
+        params={"body_name": "base_link"},
+    )
+
     # 周期性后座力（固定 80 ms 间隔，见 RECOIL_INTERVAL_S）
     trigger_shooting_recoil = EventTerm(
         func=shooting_mdp.apply_periodic_recoil_force,
@@ -750,6 +769,16 @@ class Q25RewardsCfg(RewardsCfg):
         func=shooting_mdp.on_target_hit,
         weight=0.0,
         params={"target_cfg": SceneEntityCfg("target"), "aim_body_name": "Load_sh_Link"},
+    )
+    ballistic_board_hit = RewTerm(
+        func=shooting_mdp.ballistic_board_hit,
+        weight=0.0,
+        params={"target_cfg": SceneEntityCfg("target"), "aim_body_name": "Load_sh_Link"},
+    )
+    ballistic_aim_exp = RewTerm(
+        func=shooting_mdp.ballistic_aim_exp,
+        weight=0.0,
+        params={"target_cfg": SceneEntityCfg("target"), "aim_body_name": "Load_sh_Link", "std": 0.75},
     )
     aim_lateral_miss_l2 = RewTerm(
         func=shooting_mdp.aim_lateral_miss_l2,
@@ -955,7 +984,7 @@ class Q25RewardsCfg(RewardsCfg):
 class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
     """Q25（q20b-yuan-v2_load）射击稳定性训练环境"""
 
-    # 主训练默认走完全部 26 阶段；--finetune_active_aim 可从阶段 15 checkpoint 续训
+    # 主训练默认走完全部课程阶段；--finetune_active_aim 可从阶段 15 checkpoint 续训
     shooting_train_max_stage: int = SHOOTING_MAIN_TRAIN_MAX_STAGE
     shooting_curriculum_start_stage: int = 1
     shooting_curriculum_min_stage: int = 1
@@ -977,6 +1006,11 @@ class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
         apply_training_runtime_optimizations(self)
+        from robot_lab.tasks.manager_based.locomotion.shooting_stability.velocity_pretrain import (
+            apply_q25_shooting_obs_scales_aligned_with_velocity,
+        )
+
+        apply_q25_shooting_obs_scales_aligned_with_velocity(self)
         self.rewards.is_terminated.weight = 0
         self.terminations.base_fall.params["minimum_height"] = 0.32
         # 与 velocity/Q25 一致：大腿触地时不立即终止（仍由 undesired_contacts 惩罚）
@@ -1019,7 +1053,7 @@ class Q25ShootingStabilityEnvCfg(ManagerBasedRLEnvCfg):
 
 @configclass
 class Q25ShootingStabilityFinetuneEnvCfg(Q25ShootingStabilityEnvCfg):
-    """Q25 微调：从阶段 15（主动瞄准）起，15–26 晋级/回退。"""
+    """Q25 微调：从阶段 15（主动瞄准）起，15–最高阶段晋级/回退。"""
 
     shooting_train_max_stage: int = SHOOTING_CURRICULUM_NUM_STAGES
     shooting_curriculum_start_stage: int = SHOOTING_FINETUNE_START_STAGE
